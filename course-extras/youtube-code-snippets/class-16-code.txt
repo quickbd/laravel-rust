@@ -1,0 +1,113 @@
+// Class 16-এর মূল অংশ (আসল app-এ চালিয়ে যাচাই করা)
+
+// src/http/handlers/auth.rs
+use laravel::auth::{Auth, Authenticated};
+use laravel::hash::Password;
+use laravel::inertia::{self, Inertia, Page, props};
+use laravel::model::create;
+use laravel::prelude::*;
+
+use crate::models::User;
+
+#[laravel::auth::page(login)]
+pub async fn show_login() -> Page {
+    inertia::render("auth/Login", props! { shopName => "DemoShop" })
+}
+
+pub async fn show_register() -> Page {
+    inertia::render("auth/Register", props! { shopName => "DemoShop" })
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct Register {
+    #[validate(required, max_length(255))]
+    pub name: String,
+    #[transform(lowercase)]
+    #[validate(required, email, max_length(255), unique(User::email))]
+    pub email: String,
+    #[validate(required, password, confirmed)]
+    pub password: Password,
+}
+
+pub async fn register(
+    auth: Auth<User>,
+    Valid(form): Valid<Register>,
+) -> laravel::Result<Redirect> {
+    // create! hashes the password; the plain text never reaches the database.
+    let user = create!(User {
+        name: &form.name,
+        email: &form.email,
+        password: &form.password,
+    })
+    .await?;
+
+    auth.login(&user).await?;
+
+    Ok(Redirect::to("/dashboard"))
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct Login {
+    #[transform(lowercase)]
+    #[validate(required, email)]
+    pub email: String,
+    #[validate(required)]
+    pub password: Password,
+    #[serde(default)]
+    pub remember: bool,
+}
+
+pub async fn login(auth: Auth<User>, Valid(form): Valid<Login>) -> laravel::Result<Redirect> {
+    // Wrong email or password: validation error, JSON clients get 422.
+    auth.attempt(&form.email, &form.password)
+        .remember(form.remember)
+        .await?;
+
+    Ok(Redirect::intended(dashboard, ()))
+}
+
+#[laravel::auth::page(home)]
+pub async fn dashboard(user: Authenticated<User>) -> Page {
+    inertia::render(
+        "Dashboard",
+        props! {
+            shopName => "DemoShop",
+            user => serde_json::json!({
+                "id": user.id,
+                "name": user.name,
+                "email": user.email,
+            }),
+        },
+    )
+}
+
+pub async fn logout(auth: Auth<User>, inertia: Inertia) -> laravel::Result<Redirect> {
+    auth.logout().await?;
+    inertia.clear_history();
+    Ok(Redirect::to("/products"))
+}
+
+// src/routes/web.rs-এ যোগ করা অংশ:
+// use laravel::auth::{Authenticate, RedirectIfAuthenticated};
+// route.middleware(RedirectIfAuthenticated).group(|route| {
+//     route.get("/register", auth::show_register);
+//     route.post("/register", auth::register);
+//     route.get("/login", auth::show_login);
+//     route.post("/login", auth::login);
+// });
+// route.middleware(Authenticate).group(|route| {
+//     route.get("/dashboard", auth::dashboard);
+//     route.post("/logout", auth::logout);
+// });
+//
+// Page: resources/js/pages/auth/Login.tsx, auth/Register.tsx, Dashboard.tsx
+// (Inertia Form, action=/login বা /register, method=post; logout Form action=/logout)
+//
+// পরীক্ষা (browser-এ):
+// 1. Login ছাড়া /dashboard — login page-এ ফেরত যাবে
+// 2. /register — demo নাম, email, আট অক্ষরের বেশি demo password দুইবার
+// 3. Dashboard-এ নিজের নাম ও email, তারপর Logout
+// 4. /login — ভুল password-এ error, সঠিক demo password-এ dashboard
+// আসল password শেখার account-এ ব্যবহার করবেন না।

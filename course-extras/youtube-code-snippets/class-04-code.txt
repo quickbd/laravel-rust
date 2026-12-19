@@ -1,0 +1,12 @@
+fn final_price(price_taka: i64, discount_percent: i64) -> i64 {
+    let discount = price_taka * discount_percent / 100;
+    price_taka - discount
+}
+
+fn main() {
+    let product_name = "Running Shoes";
+    let mut stock = 12;
+    stock = stock - 1;
+    println!("{} stock: {}", product_name, stock);
+    println!("Final price: {} taka", final_price(2500, 20));
+}

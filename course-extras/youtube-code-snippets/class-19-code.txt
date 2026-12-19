@@ -1,0 +1,70 @@
+// Class 19-এর design (পরিকল্পনা — নতুন table এখনো বানানো হয়নি,
+// Class 20–27-এ একে একে বানানো হবে। পুরো document: demoshop-design-bn.md)
+
+// এখন app-এ যা আছে (আসল SQLite schema দিয়ে যাচাই করা, 2026-12-15):
+// users      : id, name, email (unique), email_verified_at,
+//              password (hash), remember_token,
+//              role (default customer), timestamps        -- 3 row
+// categories : id, name, timestamps                       -- 4 row
+// products   : id, name, price (integer টাকা), stock (default 0),
+//              category_id (foreign key, nullable, on delete set null),
+//              image_path (nullable), timestamps          -- 8 row
+// সব data নমুনা/demo।
+
+// নতুন table (পরিকল্পনা):
+//
+// orders
+//   id, user_id (foreign key)
+//   customer_name, phone, address   -- checkout-এর snapshot
+//   subtotal, discount, delivery_charge, total  -- integer টাকা
+//   coupon_code (nullable)
+//   status: pending / confirmed / shipped / delivered / cancelled
+//   timestamps
+//
+// order_items
+//   id, order_id (foreign key, on delete cascade)
+//   product_id (foreign key)
+//   product_name  -- snapshot: order-এর সময়ের নাম
+//   price         -- snapshot: order-এর সময়ের দাম, integer টাকা
+//   quantity, timestamps
+//
+// coupons
+//   id, code (unique, যেমন DEMO10 নমুনা)
+//   discount_type: percent / fixed
+//   discount_value, min_subtotal, max_discount (nullable)
+//   is_active, expires_at (nullable), timestamps
+
+// Cart সিদ্ধান্ত: session cart (product id + quantity)।
+// দাম session-এ নয় — প্রতিবার database থেকে আসল দাম পড়ে হিসাব।
+// Guest-ও cart ব্যবহার করতে পারবে; পরে দরকার হলে table cart।
+
+// Status যাত্রা:
+// pending → confirmed → shipped → delivered
+// cancelled হলে stock ফেরত; delivered-এর পর বদল নয়;
+// status বদল শুধু admin, customer শুধু দেখবে।
+
+// টাকা ও stock:
+// সব টাকা integer টাকায়; total হিসাব সবসময় server-এ।
+// Checkout এক transaction-এ: order + order_items + stock কমানো;
+// stock না থাকলে rollback, stock কখনো negative নয়।
+
+// নিরাপত্তা:
+// admin কাজ শুধু admin role (Class 17 middleware);
+// customer শুধু নিজের order (ownership যাচাই);
+// coupon ছাড় server হিসাব করবে; checkout-এ login লাগবে।
+
+// Page / route মানচিত্র:
+// Class 20 project setup + demo seed
+// Class 21 admin product CRUD        /admin/products
+// Class 22 shop page                 /shop
+// Class 23 product details           /products/{product}
+// Class 24 cart                      /cart
+// Class 25 checkout + COD order      /checkout
+// Class 26 customer order history    /my-orders
+// Class 27 admin order + হিসাব       /admin/orders
+// Route-এর নাম চূড়ান্ত হবে প্রতিটা class বানানোর সময়।
+
+// নিজে যাচাই (terminal-এ):
+// sqlite3 storage/app/database.sqlite ".tables"
+// sqlite3 storage/app/database.sqlite ".schema products"
+// sqlite3 storage/app/database.sqlite "select 'products',count(*) from products union all select 'categories',count(*) from categories union all select 'users',count(*) from users;"

@@ -1,0 +1,108 @@
+// Class 17-এর মূল অংশ (আসল app-এ চালিয়ে যাচাই করা)
+
+// 1) Migration: laravel make:migration add_role_to_users_table
+// database/migrations/..._add_role_to_users_table.rs
+use laravel::db::Transaction;
+
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .alter("users", |table| {
+            table.string("role").default("customer");
+        })
+        .await
+}
+
+// তারপর: laravel migrate
+
+// 2) src/models/user.rs-এ যোগ করা অংশ
+// User struct-এর ভেতরে:
+//     #[default]
+//     pub role: String,
+//
+// impl User {
+//     pub fn is_admin(&self) -> bool {
+//         self.role == "admin"
+//     }
+// }
+
+// 3) src/http/middleware/admin.rs (নতুন ফাইল)
+use laravel::auth::Auth;
+use laravel::http::{Next, Request, Response, middleware};
+
+use crate::models::User;
+
+#[middleware]
+pub async fn ensure_admin(
+    auth: Auth<User>,
+    request: Request,
+    next: Next,
+) -> laravel::Result<Response> {
+    match auth.user().await? {
+        Some(user) if user.is_admin() => Ok(next.run(request).await),
+        Some(_) => laravel::abort!(403),
+        None => laravel::abort!(401),
+    }
+}
+
+// src/http/middleware/mod.rs-এ যোগ করুন:
+// mod admin;
+// pub use admin::ensure_admin;
+
+// 4) src/routes/web.rs — admin route group
+// use crate::http::middleware::ensure_admin;
+//
+// route.get("/products", products::index);
+// route.get("/products/{product}", products::show);
+// route
+//     .middleware((Authenticate, ensure_admin))
+//     .group(|route| {
+//         route.get("/products/create", products::create);
+//         route.post("/products", products::store);
+//         route.get("/products/{product}/edit", products::edit);
+//         route.post("/products/{product}/update", products::update);
+//         route.post("/products/{product}/delete", products::destroy);
+//     });
+
+// 5) src/models/product.rs-এর শেষে policy
+// use laravel::auth::policy;
+// use crate::models::User;
+//
+// pub struct ProductPolicy;
+//
+// #[policy]
+// impl ProductPolicy {
+//     pub fn create(user: &User) -> bool {
+//         user.is_admin()
+//     }
+//
+//     pub fn update(user: &User, _product: &Product) -> bool {
+//         user.is_admin()
+//     }
+//
+//     pub fn delete(user: &User, _product: &Product) -> bool {
+//         user.is_admin()
+//     }
+// }
+//
+// src/models/mod.rs: pub use product::{Product, ProductPolicy};
+
+// 6) Edit page-এ can যাচাই (products.rs)
+// pub async fn edit(
+//     user: Authenticated<User>,
+//     product: Product,
+// ) -> laravel::Result<Page> {
+//     let can_delete = user.can(ProductPolicy::delete, &product).await?;
+//     Ok(inertia::render(
+//         "EditProduct",
+//         props! { shopName => "DemoShop", product => product, canDelete => can_delete },
+//     ))
+// }
+
+// পরীক্ষা (browser বা curl-এ):
+// 1. Login ছাড়া /products/create — login page-এ ফেরত (302), JSON-এ 401
+// 2. নতুন account register করে /products/create — 403 (customer)
+// 3. sqlite3 storage/app/database.sqlite
+//    "update users set role='admin' where email='আপনার demo email';"
+// 4. Logout করে আবার login — /products/create এবার 200
+// 5. Demo product যোগ করে মুছে ফেলুন, সংখ্যা আগের জায়গায় ফেরত আনুন
+// আসল password শেখার account-এ ব্যবহার করবেন না, hash share করবেন না।

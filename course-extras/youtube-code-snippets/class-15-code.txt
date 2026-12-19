@@ -1,0 +1,140 @@
+// Class 15-এর মূল অংশ (আসল app-এ চালিয়ে যাচাই করা)
+
+// database/seeders/demo_shop.rs
+use laravel::db::seeder;
+use laravel::model::create;
+
+use crate::models::{Category, Product};
+
+#[seeder(without_events)]
+pub async fn demo_shop() -> laravel::Result<()> {
+    let mut category_ids = Vec::new();
+    for name in ["Shoes", "Fashion", "Electronics", "Bags"] {
+        let category = Category::update_or_create(
+            Category::name.eq(name),
+            create!(Category { .. }),
+        )
+        .await?;
+        category_ids.push(category.id);
+    }
+
+    // (name, price, stock, category index; None মানে category ছাড়া)
+    let products: [(&str, i64, i64, Option<usize>); 8] = [
+        ("Running Shoes (Demo)", 2290, 15, Some(0)),
+        ("Cotton T-Shirt (Demo)", 650, 120, Some(1)),
+        ("Smart Watch (Demo)", 3990, 42, Some(2)),
+        ("Backpack (Demo)", 1590, 35, Some(3)),
+        ("Wireless Earbuds (Demo)", 1890, 60, Some(2)),
+        ("Leather Wallet (Demo)", 990, 80, Some(1)),
+        ("Sunglasses (Demo)", 790, 45, Some(1)),
+        ("Travel Mug (Demo)", 550, 90, None),
+    ];
+
+    for (name, price, stock, category) in products {
+        let category_id = category.map(|index| category_ids[index]);
+        Product::update_or_create(
+            Product::name.eq(name),
+            create!(Product { price, stock, category_id, .. }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+// database/seeders/mod.rs-এ যোগ করুন:
+// mod demo_shop;
+// pub use demo_shop::demo_shop;
+
+// src/http/handlers/reports.rs
+use laravel::db;
+use laravel::model::create;
+use laravel::prelude::*;
+
+use crate::models::{Category, Product};
+
+pub async fn products_summary() -> laravel::Result<Json<serde_json::Value>> {
+    let affordable = Product::query()
+        .filter(Product::price.between(500, 2000))
+        .order_by(Product::price)
+        .get()
+        .await?;
+    let total_products = Product::query().count().await?;
+    let price_sum: Option<i64> = Product::query().sum(Product::price).await?;
+    let price_avg: Option<f64> = Product::query().avg(Product::price).await?;
+    let stock_sum: Option<i64> = Product::query().sum(Product::stock).await?;
+    let price_max: Option<i64> = Product::query().max(Product::price).await?;
+    let price_min: Option<i64> = Product::query().min(Product::price).await?;
+    Ok(Json(serde_json::json!({
+        "total_products": total_products,
+        "affordable_count": affordable.len(),
+        "price_sum": price_sum,
+        "price_avg": price_avg,
+        "stock_sum": stock_sum,
+        "price_max": price_max,
+        "price_min": price_min,
+        "demo": true,
+    })))
+}
+
+// Transaction সফল: Ok ফেরত দিলে commit
+pub async fn transaction_success() -> laravel::Result<Json<serde_json::Value>> {
+    let (category_id, product_id) = db::transaction(async |_tx| {
+        let category = create!(Category {
+            name: "Gift Sets".to_string(),
+        })
+        .await?;
+        let product = create!(Product {
+            name: "Gift Box (Demo)".to_string(),
+            price: 1290,
+            stock: 25,
+            category_id: Some(category.id),
+        })
+        .await?;
+        Ok((category.id, product.id))
+    })
+    .await?;
+    Ok(Json(serde_json::json!({
+        "message": "Transaction committed",
+        "category_id": category_id,
+        "product_id": product_id,
+        "demo": true,
+    })))
+}
+
+// Transaction ব্যর্থ: error ফেরত দিলে rollback
+pub async fn transaction_rollback() -> laravel::Result<Json<serde_json::Value>> {
+    let result: laravel::Result<()> = db::transaction(async |_tx| {
+        let category = create!(Category {
+            name: "Rollback Test".to_string(),
+        })
+        .await?;
+        create!(Product {
+            name: "Rollback Product (Demo)".to_string(),
+            price: 999,
+            stock: 10,
+            category_id: Some(category.id),
+        })
+        .await?;
+        Err(laravel::Error::msg("simulated payment failure (demo)"))
+    })
+    .await;
+    Ok(Json(serde_json::json!({
+        "message": "Transaction rolled back",
+        "error": result.err().map(|e| e.to_string()),
+        "demo": true,
+    })))
+}
+
+// Routes (api.rs):
+// route.get("/reports/products", reports::products_summary);
+// route.post("/demo/transaction-success", reports::transaction_success);
+// route.post("/demo/transaction-rollback", reports::transaction_rollback);
+//
+// পরীক্ষা (terminal-এ):
+// laravel db:seed demo_shop
+// laravel db:seed demo_shop
+// curl -s http://127.0.0.1:8000/api/reports/products
+// curl -s -X POST http://127.0.0.1:8000/api/demo/transaction-success
+// curl -s -X POST http://127.0.0.1:8000/api/demo/transaction-rollback
+// sqlite3 storage/app/database.sqlite "select 'products',count(*) from products union all select 'categories',count(*) from categories;"
+

@@ -1,0 +1,41 @@
+struct Product {
+    name: String,
+    price_taka: i64,
+    stock: i64,
+}
+
+impl Product {
+    fn discounted_price(&self, discount_percent: i64) -> i64 {
+        self.price_taka - self.price_taka * discount_percent / 100
+    }
+}
+
+#[allow(dead_code)]
+enum OrderStatus {
+    Pending,
+    Confirmed,
+    Shipped,
+    Delivered,
+    Cancelled,
+}
+
+fn main() {
+    let shoe = Product {
+        name: String::from("Running Shoes"),
+        price_taka: 2500,
+        stock: 12,
+    };
+    println!("{}: {} taka, stock {}", shoe.name, shoe.discounted_price(20), shoe.stock);
+
+    let status = OrderStatus::Shipped;
+    match status {
+        OrderStatus::Shipped => println!("Order shipped, on the way"),
+        _ => println!("Order is not shipped yet"),
+    }
+
+    let coupon: Option<i64> = Some(200);
+    match coupon {
+        Some(amount) => println!("Coupon discount: {} taka", amount),
+        None => println!("No coupon"),
+    }
+}

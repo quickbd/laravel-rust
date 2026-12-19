@@ -1,0 +1,56 @@
+// src/http/handlers/shop.rs
+#[derive(Serialize, Clone)]
+pub struct ApiProduct {
+    pub id: u64,
+    pub name: &'static str,
+    pub price: u64,
+    pub stock: u64,
+}
+
+pub async fn product_json(Params(id): Params<u64>) -> Response {
+    match demo_products().into_iter().find(|p| p.id == id) {
+        Some(product) => Json(product).into_response(),
+        None => Json(json!({
+            "message": format!("Product {id} not found"),
+            "demo": true,
+        }))
+        .with_status(StatusCode::NOT_FOUND),
+    }
+}
+
+#[laravel::query]
+pub struct SearchQuery {
+    #[default]
+    pub q: String,
+}
+
+pub async fn search(Query(query): Query<SearchQuery>) -> Json<Value> {
+    // demo_products() থেকে নামে মিল আছে এমন product বেছে JSON উত্তর
+}
+
+#[laravel::input]
+pub struct CartInput {
+    pub product_id: u64,
+    pub quantity: u64,
+}
+
+pub async fn cart_add(request: Request) -> laravel::Result<Created<Value>> {
+    let input: CartInput = request.parse()?;
+    Ok(Created(json!({
+        "message": "Added to cart (demo)",
+        "product_id": input.product_id,
+        "quantity": input.quantity,
+        "demo": true,
+    })))
+}
+
+pub async fn shop_redirect() -> Redirect {
+    Redirect::to("/products")
+}
+
+// src/routes/api.rs
+route.get("/products/{id}", shop::product_json);
+route.get("/search", shop::search);
+route.post("/cart/add", shop::cart_add);
+// src/routes/web.rs
+route.get("/shop", shop::shop_redirect);

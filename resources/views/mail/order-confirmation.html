@@ -1,0 +1,15 @@
+{% extends "laravel::mail.message" %}
+{% import "laravel::mail.components" as mail %}
+
+{% block content %}
+    <h1>Order #{{ order_id }} নিশ্চিত হয়েছে</h1>
+    <p>আসসালামু আলাইকুম {{ customer_name }}, আপনার order আমরা পেয়েছি। Cash on Delivery — পণ্য হাতে পেয়ে টাকা দেবেন।</p>
+    {% call mail.panel() %}
+        {{ items_text }}<br>
+        Subtotal: {{ subtotal }} টাকা<br>
+        ছাড়: {{ discount }} টাকা<br>
+        Delivery: {{ delivery_charge }} টাকা<br>
+        <strong>মোট (COD): {{ total }} টাকা</strong>
+    {% endcall %}
+    <p>Order-এর অবস্থা app-এর "আমার Order" page-এ দেখতে পারবেন। সব তথ্য নমুনা demo data।</p>
+{% endblock %}

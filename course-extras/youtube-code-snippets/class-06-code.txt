@@ -1,0 +1,19 @@
+fn print_product(name: &String, price_taka: &i64) {
+    println!("Product: {}, price: {} taka", name, price_taka);
+}
+
+fn sell_one(stock: &mut i64) {
+    *stock -= 1;
+}
+
+fn main() {
+    let name = String::from("Running Shoes");
+    let price_taka = 2500;
+    let mut stock = 12;
+
+    print_product(&name, &price_taka);
+    sell_one(&mut stock);
+
+    println!("Stock after one sale: {}", stock);
+    println!("Owner still has: {}", name);
+}

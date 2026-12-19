@@ -1,0 +1,124 @@
+// src/http/handlers/products.rs (Class 13-এর মূল অংশ)
+use laravel::inertia::{self, Page, props};
+use laravel::prelude::*;
+use crate::models::Product;
+
+// Update: একই validation, তারপর update! দিয়ে row বদলানো।
+#[laravel::input(fills = Product)]
+#[validate(anyone)]
+pub struct UpdateProduct {
+    #[validate(required, min_length(3), max_length(255))]
+    pub name: String,
+    #[validate(required, min_value(1), max_value(1000000))]
+    pub price: i64,
+    #[validate(required, min_value(0), max_value(10000))]
+    pub stock: i64,
+}
+
+pub async fn edit(product: Product) -> Page {
+    inertia::render(
+        "EditProduct",
+        props! { shopName => "DemoShop", product => product },
+    )
+}
+
+pub async fn update(
+    mut product: Product,
+    Valid(form): Valid<UpdateProduct>,
+) -> laravel::Result<Redirect> {
+    laravel::model::update!(product { ..&form }).await?;
+    inertia::flash(
+        "toast",
+        format!("Updated {} (id {})", product.name, product.id),
+    )?;
+    Ok(Redirect::to("/products"))
+}
+
+pub async fn update_api(
+    mut product: Product,
+    Valid(form): Valid<UpdateProduct>,
+) -> laravel::Result<Json<serde_json::Value>> {
+    laravel::model::update!(product { ..&form }).await?;
+    Ok(Json(serde_json::json!({
+        "message": "Product updated",
+        "id": product.id,
+        "name": product.name,
+        "price": product.price,
+        "stock": product.stock,
+        "demo": true,
+    })))
+}
+
+// Delete: delete() model-টাকেই consume করে, পরে আর ব্যবহার করা যায় না।
+pub async fn destroy(product: Product) -> laravel::Result<Redirect> {
+    let name = product.name.clone();
+    product.delete().await?;
+    inertia::flash("toast", format!("Deleted {name}"))?;
+    Ok(Redirect::to("/products"))
+}
+
+pub async fn destroy_api(product: Product) -> laravel::Result<Json<serde_json::Value>> {
+    let (id, name) = (product.id, product.name.clone());
+    product.delete().await?;
+    Ok(Json(serde_json::json!({
+        "message": "Product deleted",
+        "id": id,
+        "name": name,
+        "demo": true,
+    })))
+}
+
+// Search + filter + sort + pagination এক query-তে।
+#[laravel::query]
+pub struct ProductListQuery {
+    #[default]
+    pub q: String,
+    pub max_price: Option<i64>,
+    #[default]
+    pub sort: String,
+    pub per_page: Option<u64>,
+}
+
+pub async fn index_query(
+    Query(query): Query<ProductListQuery>,
+) -> laravel::Result<Json<serde_json::Value>> {
+    let max_price = query.max_price.unwrap_or(i64::MAX);
+    let per_page = query.per_page.unwrap_or(10).clamp(1, 50);
+    let base = Product::query()
+        .filter(Product::name.contains(&query.q) & Product::price.le(max_price));
+    let page = match query.sort.as_str() {
+        "price_asc" => base.order_by(Product::price).paginate(per_page).await?,
+        "price_desc" => base.order_by(Product::price.desc()).paginate(per_page).await?,
+        "name" => base.order_by(Product::name).paginate(per_page).await?,
+        _ => base.order_by(Product::id).paginate(per_page).await?,
+    };
+    Ok(Json(serde_json::json!({
+        "total": page.total(),
+        "per_page": page.per_page(),
+        "current_page": page.current_page(),
+        "last_page": page.last_page(),
+        "products": page.items(),
+        "demo": true,
+    })))
+}
+
+// Routes:
+// web.rs: route.get("/products/{product}/edit", products::edit);
+//         route.post("/products/{product}/update", products::update);
+//         route.post("/products/{product}/delete", products::destroy);
+// api.rs: route.patch("/products/{product}", products::update_api);
+//         route.delete("/products/{product}", products::destroy_api);
+//         route.get("/products-list", products::index_query);
+//
+// EditProduct.tsx: Form action=/products/{id}/update method=post,
+// input-এ defaultValue={product.name} ইত্যাদি; delete Form-এ
+// onSubmit-এ window.confirm("Delete ...? This cannot be undone.")
+//
+// পরীক্ষা (terminal-এ):
+// curl -i -X PATCH http://127.0.0.1:8000/api/products/1 -H "Content-Type: application/json" -d "{\"name\":\"Running Shoes (Demo)\",\"price\":2290,\"stock\":15}"
+// curl -s "http://127.0.0.1:8000/api/products-list?q=shoe"
+// curl -s "http://127.0.0.1:8000/api/products-list?max_price=1000&sort=price_asc"
+// curl -s "http://127.0.0.1:8000/api/products-list?per_page=4&page=2"
+// curl -i -X DELETE http://127.0.0.1:8000/api/products/10
+// sqlite3 storage/app/database.sqlite "select id, name, price, stock from products order by id;"
+

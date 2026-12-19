@@ -1,0 +1,85 @@
+// Class 23-এর মূল অংশ (আসল app-এ চালিয়ে যাচাই করা)
+
+// src/http/handlers/products.rs — product details handler
+// Route model binding: ঠিকানার id দিয়ে Laravel নিজে row খুঁজে দেয়,
+// না পেলে নিজে থেকে 404 — handler চলেই না।
+pub async fn show(mut product: Product) -> laravel::Result<Page> {
+    product.load(Product::category).await?;
+    let category = match &*product.category {
+        Some(category) => Some(serde_json::json!({
+            "id": category.id,
+            "name": category.name,
+        })),
+        None => None,
+    };
+    // Related: একই category, নিজের id বাদে (ne = not equal),
+    // সর্বশেষ আগে, limit 4। Category না থাকলে খালি তালিকা, error নয়।
+    let related = match product.category_id {
+        Some(category_id) => {
+            Product::query()
+                .with(Product::category)
+                .filter(
+                    Product::category_id.eq(category_id) & Product::id.ne(product.id),
+                )
+                .order_by(Product::id.desc())
+                .limit(4)
+                .get()
+                .await?
+        }
+        None => Vec::new(),
+    };
+    let related_rows: Vec<serde_json::Value> = related
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "id": item.id,
+                "name": item.name,
+                "price": item.price,
+                "stock": item.stock,
+                "stock_status": stock_status(item.stock),
+                "image_path": item.image_path,
+                "category": item.category.as_ref().map(|c| c.name.clone()),
+            })
+        })
+        .collect();
+    Ok(inertia::render(
+        "ProductDetails",
+        props! {
+            shopName => "DemoShop",
+            product => serde_json::json!({
+                "id": product.id,
+                "name": product.name,
+                "price": product.price,
+                "stock": product.stock,
+                "stock_status": stock_status(product.stock),
+                "image_path": product.image_path,
+                "category": category,
+            }),
+            relatedProducts => related_rows,
+        },
+    ))
+}
+
+// src/routes/web.rs — details সবার জন্য খোলা, middleware নেই:
+// route.get("/products/{product}", products::show);
+// Admin edit/update/delete আগের মতোই admin group-এর ভেতরে।
+
+// Page: resources/js/pages/ProductDetails.tsx
+// উপরে breadcrumb: Home / Shop / category (link: /shop?category_id=...) / নাম।
+// বাঁদিকে বড় ছবি বা নামের প্রথম অক্ষরের বাক্স, নিচে নমুনা ছবি লেখা।
+// ডানদিকে category, নাম, দাম টাকায়, stock badge (out লাল, low হলুদ, ok সবুজ)।
+// Quantity useState দিয়ে: 1-এর নিচে নয়, stock-এর বেশি নয়, মোট দাম বদলায়।
+// Add to Cart বোতাম আজ placeholder — আসল cart Class 24-এ,
+// stock শেষ হলে বোতাম বন্ধ। নিচে related কার্ড, প্রতিটা তার details-এর link।
+
+// Shop.tsx আর Home.tsx-এ কার্ড এখন Link:
+// <Link href={`/products/${product.id}`}> ...কার্ডের ভেতরের অংশ... </Link>
+
+// পরীক্ষা (browser বা curl-এ):
+// 1. Login ছাড়া /products/1 — 200, Running Shoes 2290, related 2টি
+//    (Sneakers 1990, Formal Shoes 2890 — নিজে তালিকায় নেই)
+// 2. /products/3 — Smart Watch 3990, related 3টি (Electronics মোট 4)
+// 3. Breadcrumb-এর Shoes link /shop?category_id=1 — total 3
+// 4. /products/999 আর /products/abc — দুটোতেই 404
+// 5. Stock শূন্য product-এ বোতাম বন্ধ, Stock শেষ লেখা
+// সব product নমুনা data, দাম integer টাকায়।

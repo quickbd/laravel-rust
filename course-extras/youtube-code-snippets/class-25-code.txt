@@ -1,0 +1,466 @@
+// Class 25-এর মূল অংশ (আসল app-এ checkout, coupon, COD order চালিয়ে যাচাই করা)
+
+// database/migrations/2026_12_14_202341_create_coupons_table.rs
+use laravel::db::Transaction;
+
+// Class 25: coupons table — ছাড়ের code, percent নাকি fixed, শর্তসহ।
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .create("coupons", |table| {
+            table.id();
+            table.string("code").unique();
+            table.string("discount_type");
+            table.big_integer("discount_value");
+            table.big_integer("min_subtotal").default(0);
+            table.big_integer("max_discount").nullable();
+            table.boolean("is_active").default(true);
+            table.timestamp("expires_at").nullable();
+            table.timestamps();
+        })
+        .await
+}
+
+// database/migrations/2026_12_14_202355_create_orders_table.rs
+use laravel::db::Transaction;
+
+// Class 25: orders table — ক্রেতার তথ্যের snapshot আর server-এর হিসাব।
+// সব টাকা integer টাকায়: total = subtotal - discount + delivery_charge।
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .create("orders", |table| {
+            table.id();
+            table.foreign_id("user_id").constrained().cascade_on_delete();
+            table.string("customer_name");
+            table.string("phone");
+            table.text("address");
+            table.big_integer("subtotal");
+            table.big_integer("discount").default(0);
+            table.big_integer("delivery_charge").default(0);
+            table.big_integer("total");
+            table.string("coupon_code").nullable();
+            table.string("status").default("pending");
+            table.timestamps();
+        })
+        .await
+}
+
+// database/migrations/2026_12_14_202407_create_order_items_table.rs
+use laravel::db::Transaction;
+
+// Class 25: order_items table — প্রতিটা product-এর snapshot নাম ও দাম,
+// যাতে পরে দাম বদলালেও পুরনো order-এর হিসাব না বদলায়।
+// product_id nullable + null_on_delete: product মুছলেও order-এর লাইন থাকে।
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .create("order_items", |table| {
+            table.id();
+            table.foreign_id("order_id").constrained().cascade_on_delete();
+            table
+                .foreign_id("product_id")
+                .nullable()
+                .constrained()
+                .null_on_delete();
+            table.string("product_name");
+            table.big_integer("price");
+            table.big_integer("quantity");
+            table.timestamps();
+        })
+        .await
+}
+
+// src/models/coupon.rs
+use laravel::model::model;
+use laravel::time::Timestamp;
+
+// Class 25: Coupon model — ছাড়ের নিয়ম database-এ, হিসাব server-এ।
+#[model]
+pub struct Coupon {
+    pub id: i64,
+    pub code: String,
+    pub discount_type: String,
+    pub discount_value: i64,
+    #[default]
+    pub min_subtotal: i64,
+    #[default]
+    pub max_discount: Option<i64>,
+    #[default]
+    pub is_active: bool,
+    #[default]
+    pub expires_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+// src/models/order.rs
+use laravel::model::{HasMany, model};
+use laravel::time::Timestamp;
+
+use crate::models::OrderItem;
+
+// Class 25: Order model — একটা order, তার অনেক item।
+// customer_name/phone/address checkout-এর snapshot; টাকা integer টাকায়।
+#[model]
+pub struct Order {
+    pub id: i64,
+    pub user_id: i64,
+    pub customer_name: String,
+    pub phone: String,
+    pub address: String,
+    pub subtotal: i64,
+    #[default]
+    pub discount: i64,
+    #[default]
+    pub delivery_charge: i64,
+    pub total: i64,
+    #[default]
+    pub coupon_code: Option<String>,
+    #[default]
+    pub status: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+
+    #[has_many]
+    pub items: HasMany<OrderItem>,
+}
+
+// src/models/order_item.rs
+use laravel::model::model;
+use laravel::time::Timestamp;
+
+// Class 25: OrderItem model — product_name ও price order-এর সময়ের snapshot।
+#[model]
+pub struct OrderItem {
+    pub id: i64,
+    pub order_id: i64,
+    #[default]
+    pub product_id: Option<i64>,
+    pub product_name: String,
+    pub price: i64,
+    pub quantity: i64,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+// src/models/mod.rs-এ যোগ করুন:
+// mod coupon; mod order; mod order_item;
+// pub use coupon::Coupon; pub use order::Order; pub use order_item::OrderItem;
+
+// src/http/handlers/checkout.rs
+use laravel::auth::Authenticated;
+use laravel::db;
+use laravel::inertia::{self, Page, props};
+use laravel::model::create;
+use laravel::prelude::*;
+
+use crate::http::handlers::cart::cart_items;
+use crate::models::{Coupon, Order, OrderItem, Product, User};
+
+// Class 25: checkout — coupon, Cash on Delivery order, stock কমানো।
+// হিসাব সবসময় server-এ, integer টাকায়। Delivery charge 60 টাকা;
+// ছাড়ের পর 5000 টাকা বা বেশি হলে delivery ফ্রি।
+const DELIVERY_CHARGE: i64 = 60;
+const FREE_DELIVERY_MIN: i64 = 5000;
+
+fn delivery_and_total(subtotal: i64, discount: i64) -> (i64, i64) {
+    let payable = subtotal - discount;
+    let delivery = if payable >= FREE_DELIVERY_MIN {
+        0
+    } else {
+        DELIVERY_CHARGE
+    };
+    (delivery, payable + delivery)
+}
+
+// Coupon-এর ছাড় server হিসাব করে: code আছে কিনা, চালু কিনা,
+// মেয়াদ আছে কিনা, সর্বনিম্ন কেনাকাটা হয়েছে কিনা — সব যাচাই এখানে।
+async fn coupon_discount(
+    code: &str,
+    subtotal: i64,
+) -> laravel::Result<Result<(i64, String), String>> {
+    let code = code.trim().to_uppercase();
+    if code.is_empty() {
+        return Ok(Ok((0, String::new())));
+    }
+    let coupon = Coupon::query()
+        .filter(Coupon::code.eq(&code))
+        .first()
+        .await?;
+    let Some(coupon) = coupon else {
+        return Ok(Err(format!("{code} coupon পাওয়া যায়নি")));
+    };
+    if !coupon.is_active {
+        return Ok(Err(format!("{code} coupon এখন বন্ধ আছে")));
+    }
+    if let Some(expires_at) = coupon.expires_at {
+        if expires_at < laravel::now().timestamp() {
+            return Ok(Err(format!("{code} coupon-এর মেয়াদ শেষ")));
+        }
+    }
+    if subtotal < coupon.min_subtotal {
+        return Ok(Err(format!(
+            "{code} coupon-এর জন্য কমপক্ষে {} টাকার কেনাকাটা লাগবে",
+            coupon.min_subtotal
+        )));
+    }
+    let mut discount = if coupon.discount_type == "percent" {
+        subtotal * coupon.discount_value / 100
+    } else {
+        coupon.discount_value
+    };
+    if let Some(max_discount) = coupon.max_discount {
+        discount = discount.min(max_discount);
+    }
+    Ok(Ok((discount.min(subtotal), code)))
+}
+
+// Cart-এর লাইন database থেকে তাজা দামে পড়া (Class 24-এর একই নিয়ম)।
+async fn cart_lines(session: &Session) -> laravel::Result<Vec<(Product, i64)>> {
+    let mut lines = Vec::new();
+    for item in cart_items(session) {
+        if let Some(product) = Product::query()
+            .filter(Product::id.eq(item.product_id))
+            .first()
+            .await?
+        {
+            lines.push((product, item.quantity));
+        }
+    }
+    Ok(lines)
+}
+
+#[laravel::query]
+pub struct CheckoutQuery {
+    #[default]
+    pub coupon: String,
+}
+
+// Checkout page: login লাগবে (order কার, তা জানতে হবে)।
+// Guest এলে login page-এ যাবে, cart session-এ থেকে যাবে।
+pub async fn index(
+    session: Session,
+    user: Authenticated<User>,
+    Query(query): Query<CheckoutQuery>,
+) -> laravel::Result<Response> {
+    let lines = cart_lines(&session).await?;
+    if lines.is_empty() {
+        inertia::flash("toast", "Cart খালি, আগে product যোগ করুন".to_string())?;
+        return Ok(Redirect::to("/cart").into_response());
+    }
+    let subtotal: i64 = lines.iter().map(|(p, q)| p.price * q).sum();
+    let (discount, coupon_code, coupon_error) = match coupon_discount(&query.coupon, subtotal).await?
+    {
+        Ok((discount, code)) => (discount, code, String::new()),
+        Err(message) => (0, query.coupon.trim().to_uppercase(), message),
+    };
+    let (delivery, total) = delivery_and_total(subtotal, discount);
+    let rows: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|(product, quantity)| {
+            serde_json::json!({
+                "product_id": product.id,
+                "name": product.name,
+                "price": product.price,
+                "stock": product.stock,
+                "quantity": quantity,
+                "line_total": product.price * quantity,
+            })
+        })
+        .collect();
+    Ok(inertia::render(
+        "Checkout",
+        props! {
+            shopName => "DemoShop",
+            customerName => user.name.clone(),
+            items => rows,
+            subtotal => subtotal,
+            discount => discount,
+            deliveryCharge => delivery,
+            total => total,
+            couponCode => coupon_code,
+            couponError => coupon_error,
+        },
+    )
+    .into_response())
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+pub struct PlaceOrder {
+    #[validate(required, min_length(3), max_length(255))]
+    pub customer_name: String,
+    // বাংলাদেশি মোবাইল নম্বর: 01 দিয়ে শুরু, তারপর 3-9, মোট 11 অঙ্ক।
+    #[validate(required, regex(r"\A01[3-9][0-9]{8}\z"))]
+    pub phone: String,
+    #[validate(required, min_length(10), max_length(500))]
+    pub address: String,
+    // Option মানে খালি পাঠানো যাবে — coupon না থাকলেও order চলবে।
+    #[validate(max_length(50))]
+    pub coupon_code: Option<String>,
+}
+
+// Order দেওয়া: এক transaction-এ order + order_items + stock কমানো।
+// Stock যথেষ্ট না থাকলে পুরোটা rollback — অর্ধেক order থাকবে না,
+// cart-ও খালি হবে না। Cart খালি হয় শুধু সফল order-এর পর।
+pub async fn store(
+    session: Session,
+    user: Authenticated<User>,
+    Valid(form): Valid<PlaceOrder>,
+) -> laravel::Result<Redirect> {
+    let items = cart_items(&session);
+    if items.is_empty() {
+        inertia::flash("toast", "Cart খালি, order দেওয়া যায়নি".to_string())?;
+        return Ok(Redirect::to("/cart"));
+    }
+    let user_id = user.id as i64;
+    let result: laravel::Result<Order> = db::transaction(async |_tx| {
+        // Transaction-এর ভেতরে আবার database থেকে দাম ও stock পড়া —
+        // cart-এ যোগ করার পর দাম বদলে থাকলে নতুন দামই ধরবে।
+        let mut lines: Vec<(Product, i64)> = Vec::new();
+        for item in &items {
+            let product = Product::query()
+                .filter(Product::id.eq(item.product_id))
+                .first()
+                .await?;
+            let Some(product) = product else {
+                return Err(laravel::Error::msg(
+                    "cart-এর একটা product আর দোকানে নেই, cart দেখে আবার চেষ্টা করুন",
+                ));
+            };
+            if item.quantity > product.stock {
+                return Err(laravel::Error::msg(format!(
+                    "{}-এর stock মাত্র {}, আপনি চেয়েছেন {}টি — quantity কমিয়ে আবার চেষ্টা করুন",
+                    product.name, product.stock, item.quantity
+                )));
+            }
+            lines.push((product, item.quantity));
+        }
+        let subtotal: i64 = lines.iter().map(|(p, q)| p.price * q).sum();
+        let (discount, coupon_code) = match coupon_discount(form.coupon_code.as_deref().unwrap_or(""), subtotal).await? {
+            Ok(pair) => pair,
+            Err(message) => return Err(laravel::Error::msg(message)),
+        };
+        let (delivery, total) = delivery_and_total(subtotal, discount);
+        let order = create!(Order {
+            user_id,
+            customer_name: &form.customer_name,
+            phone: &form.phone,
+            address: &form.address,
+            subtotal,
+            discount,
+            delivery_charge: delivery,
+            total,
+            coupon_code: if coupon_code.is_empty() {
+                None
+            } else {
+                Some(coupon_code)
+            },
+            status: "pending".to_string(),
+        })
+        .await?;
+        for (mut product, quantity) in lines {
+            // Snapshot: order-এর সময়ের নাম ও দাম কপি করে রাখা।
+            create!(OrderItem {
+                order_id: order.id,
+                product_id: Some(product.id),
+                product_name: product.name.clone(),
+                price: product.price,
+                quantity,
+            })
+            .await?;
+            laravel::model::update!(product { stock: product.stock - quantity }).await?;
+        }
+        Ok(order)
+    })
+    .await;
+    match result {
+        Ok(order) => {
+            session.forget("cart");
+            inertia::flash(
+                "toast",
+                format!("Order {} দেওয়া হয়েছে, মোট {} টাকা (COD)", order.id, order.total),
+            )?;
+            Ok(Redirect::to(&format!("/checkout/success/{}", order.id)))
+        }
+        Err(error) => {
+            inertia::flash("toast", error.to_string())?;
+            Ok(Redirect::to("/checkout"))
+        }
+    }
+}
+
+// Order সফল page: শুধু নিজের order — অন্যের order id বসালে 404।
+pub async fn success(
+    user: Authenticated<User>,
+    mut order: Order,
+) -> laravel::Result<Page> {
+    laravel::abort_if(order.user_id != user.id as i64, 404)?;
+    order.load(Order::items).await?;
+    let items: Vec<serde_json::Value> = order
+        .items
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "product_name": item.product_name,
+                "price": item.price,
+                "quantity": item.quantity,
+                "line_total": item.price * item.quantity,
+            })
+        })
+        .collect();
+    Ok(inertia::render(
+        "OrderSuccess",
+        props! {
+            shopName => "DemoShop",
+            order => serde_json::json!({
+                "id": order.id,
+                "customer_name": order.customer_name,
+                "phone": order.phone,
+                "address": order.address,
+                "subtotal": order.subtotal,
+                "discount": order.discount,
+                "delivery_charge": order.delivery_charge,
+                "total": order.total,
+                "coupon_code": order.coupon_code,
+                "status": order.status,
+            }),
+            items => items,
+        },
+    ))
+}
+
+// src/http/handlers/mod.rs-এ যোগ করুন: pub mod checkout;
+// src/http/handlers/cart.rs-এ cart_items এখন pub (checkout ব্যবহার করে)।
+
+// src/routes/web.rs — checkout login group-এর ভেতরে:
+// route.middleware(Authenticate).group(|route| {
+//     route.get("/checkout", checkout::index);
+//     route.post("/checkout", checkout::store);
+//     route.get("/checkout/success/{order}", checkout::success);
+// });
+
+// database/seeders/demo_shop.rs-এ demo coupon (update_or_create code ধরে):
+// DEMO10  percent 10, min 1000, max_discount 500, active
+// FLAT200 fixed 200, min 2000, active
+// OLD50   percent 50, min 500, active, expires_at এক বছর আগে (মেয়াদ শেষ)
+// OFF100  fixed 100, min 500, is_active false (বন্ধ)
+// তারপর: laravel migrate && laravel db:seed demo_shop
+
+// Page: resources/js/pages/Checkout.tsx
+// বাঁদিকে form: customer_name, phone, address, coupon_code (errors দেখায়)।
+// ডানদিকে সারসংক্ষেপ: items, subtotal, discount, deliveryCharge, total,
+// coupon যাচাইয়ের GET form (?coupon=DEMO10), couponError বার্তা।
+// OrderSuccess.tsx: order নম্বর, status, snapshot item, পুরো হিসাব, COD মোট।
+// Cart.tsx: checkout বোতাম এখন আসল Link href=/checkout।
+
+// পরীক্ষা (browser বা curl cookie jar-এ, সব demo data):
+// 1. Guest cart-এ Running Shoes x2 + T-Shirt x1, /checkout — 302 login page
+// 2. Register/login-এর পর cartCount 3, /checkout subtotal 5230, delivery ফ্রি
+// 3. ?coupon=DEMO10 — ছাড় 500 (সীমা), delivery 60, total 4790
+//    ?coupon=FLAT200 — ছাড় 200, delivery ফ্রি, total 5030
+//    OLD50 মেয়াদ শেষ, OFF100 বন্ধ, অজানা code পাওয়া যায়নি
+// 4. ভুল ফোন নম্বরে form error, order হয় না
+// 5. DEMO10 দিয়ে order — success page total 4790, status pending,
+//    stock কমে, cart খালি হয়
+// 6. খালি cart-এ checkout cart page-এ ফেরত; stock কম থাকলে rollback,
+//    order হয় না, cart থেকে যায়
+// নিজের আসল ফোন/ঠিকানা শেখার app-এ দেবেন না — demo তথ্য ব্যবহার করুন।

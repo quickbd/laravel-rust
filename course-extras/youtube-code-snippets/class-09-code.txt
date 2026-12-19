@@ -1,0 +1,55 @@
+// src/http/handlers/products.rs
+pub async fn index() -> Page {
+    let products = vec![
+        Product { id: 1, name: "Running Shoes (Demo)", price: 2490, stock: 18 },
+        Product { id: 2, name: "Cotton T-Shirt (Demo)", price: 650, stock: 120 },
+        Product { id: 3, name: "Smart Watch (Demo)", price: 3990, stock: 42 },
+        Product { id: 4, name: "Backpack (Demo)", price: 1590, stock: 35 },
+    ];
+    inertia::render("Products", props! { shopName => "DemoShop", products => products })
+}
+
+// resources/js/pages/Products.tsx
+interface Product {
+    id: number;
+    name: string;
+    price: number;
+    stock: number;
+}
+
+interface ProductsProps {
+    shopName: string;
+    products: Product[];
+}
+
+export default function Products({ shopName, products }: ProductsProps) {
+    return (
+        <ShopLayout shopName={shopName}>
+            <Head title="DemoShop Products" />
+            <h1 className="text-4xl font-bold text-slate-900">Products</h1>
+            <div className="mt-8 grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
+                {products.map((product) => (
+                    <article key={product.id} className="rounded-2xl bg-white p-5 shadow-sm">
+                        <h2 className="mt-4 text-lg font-semibold">{product.name}</h2>
+                        <p className="mt-2 text-2xl font-bold text-teal-700">
+                            ৳{product.price.toLocaleString()}
+                        </p>
+                        <p className="mt-1 text-sm text-slate-500">Stock: {product.stock}</p>
+                        <Link href={`/products/${product.id}`}>View product</Link>
+                    </article>
+                ))}
+            </div>
+        </ShopLayout>
+    );
+}
+
+// resources/js/layouts/ShopLayout.tsx — header/footer, children মাঝখানে
+export default function ShopLayout({ shopName, children }) {
+    return (
+        <div className="min-h-screen bg-slate-100">
+            <header>{/* shopName, Home/Products Link, Demo data badge */}</header>
+            <main className="mx-auto max-w-6xl px-6 py-10">{children}</main>
+            <footer>{/* DemoShop footer */}</footer>
+        </div>
+    );
+}

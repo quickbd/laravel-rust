@@ -1,0 +1,88 @@
+// Class 34-এর মূল অংশ (local production simulation-এ চালিয়ে যাচাই করা,
+// laravel-rust 0.3.0 beta)। আজ আসল server-এ কিছু তোলা হয়নি —
+// একই ধাপ VPS বা Laravel Cloud-এ হুবহু চলবে।
+
+// 1) Production build (নিজের machine-এ বা Cloud build command-এ)
+// cargo build --release
+// npm run build
+// Server-এ যাবে: target/release/demoshop (binary, 66M)
+// সঙ্গে folder: public/  resources/views/  storage/
+
+// 2) Production .env (secret শুধু server-এ, code/Git-এ নয়)
+APP_ENV=production
+APP_DEBUG=false
+APP_URL=https://shop.example.com
+APP_KEY=base64:...   # ./demoshop key:generate --show দিয়ে নতুন
+DB_CONNECTION=sqlite
+# বড় হলে PostgreSQL: Cargo.toml-এ "database-postgres" feature
+# যোগ করে rebuild, তারপর DATABASE_URL=postgres://...
+QUEUE_CONNECTION=database
+CACHE_STORE=database
+MAIL_MAILER=log   # production-এ আসল email provider-এর তথ্য বসান
+BROADCAST_CONNECTION=reverb
+SERVER_HOST=127.0.0.1
+SERVER_PORT=8000
+# Reverb: শোনার port আর browser-এর port আলাদা setting
+REVERB_SERVER_HOST=127.0.0.1
+REVERB_SERVER_PORT=8080
+REVERB_HOST=ws.example.com
+REVERB_PORT=443
+REVERB_SCHEME=https
+
+// 3) Database তৈরি (production-এ --force লাগে, নইলে confirmation-এ থামে)
+// ./demoshop migrate --force
+// ./demoshop db:seed demo_shop --force   # শুধু demo data, আসল দোকানে নয়
+
+// 4) তিনটা process চালু রাখতে হয়
+// ./demoshop                # app
+// ./demoshop queue:work     # queue worker (deploy-এ restart)
+// ./demoshop reverb:start   # WebSocket server
+// যাচাই: curl http://127.0.0.1:8000/up   -> 200
+
+// 5) Scheduler-এর একটাই cron entry (VPS-এ)
+// * * * * * cd /srv/demoshop && ./demoshop schedule:run >> /dev/null 2>&1
+
+// 6) উদাহরণ systemd unit — /etc/systemd/system/demoshop.service
+[Unit]
+Description=DemoShop app (Laravel Rust)
+After=network.target
+
+[Service]
+User=demoshop
+WorkingDirectory=/srv/demoshop
+ExecStart=/srv/demoshop/demoshop
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+// queue আর reverb-এর জন্য একই ছাঁচে আলাদা unit,
+// ExecStart-এ যথাক্রমে queue:work আর reverb:start।
+// নতুন version: binary বদলে তিনটা process-ই restart।
+
+// 7) উদাহরণ Caddyfile — reverse proxy + HTTPS নিজে থেকে
+shop.example.com {
+    reverse_proxy 127.0.0.1:8000
+}
+ws.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+// Nginx দিয়েও একই কাজ হয়, config একটু লম্বা।
+// Proxy-র পেছনে app-কে proxy বিশ্বাস করাতে হয় (docs: trust_proxies),
+// নইলে ক্রেতার আসল IP আর https ঠিকানা ভুল আসে।
+
+// 8) Laravel Cloud (official docs preview, আজ account খোলা হয়নি)
+// Build commands:   cargo build --release
+//                   npm ci && npm run build
+// Deploy commands:  example-app migrate --force
+// Cloud সামলায়: database, managed queue (QUEUE_CONNECTION=cloud,
+// sqs feature লাগে), scheduler, managed Reverb, HTTPS, logs।
+// খরচ plan অনুযায়ী বদলায় — তোলার আগে website-এ দেখে হিসাব করুন।
+
+// মনে রাখুন:
+// - APP_DEBUG production-এ সবসময় false
+// - local-এর key/secret server-এ নয়, নতুন গোপন মান
+// - upload local storage-এ রাখলে deploy-এ হারাতে পারে —
+//   object storage (Cloud/S3) ব্যবহার করুন
+// - Laravel Rust beta (0.x): update-এ breaking change আসতে পারে,
+//   backup রেখে তারপর আসল দোকান তুলুন

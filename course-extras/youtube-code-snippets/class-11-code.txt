@@ -1,0 +1,33 @@
+// database/migrations/2026_12_14_155825_create_products_table.rs
+// (আপনার file-এর নামে নিজের তারিখ-সময় থাকবে)
+use laravel::db::Transaction;
+
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .create("products", |table| {
+            table.id();
+            table.string("name");
+            table.big_integer("price");
+            table.big_integer("stock").default(0);
+            table.timestamps();
+        })
+        .await
+}
+
+// Commands (terminal-এ একে একে চালান):
+// laravel make:migration create_products_table
+// laravel migrate:status
+// laravel migrate
+// laravel migrate:status
+// sqlite3 storage/app/database.sqlite ".schema products"
+// laravel migrate
+//
+// শুধু নিজের computer-এর শেখার database-এ, backup নিয়ে:
+// laravel migrate:fresh
+//
+// Cargo.toml-এ SQLite feature:
+// laravel-rust = { version = "0.3", features = ["database-sqlite", "redis", "sqs"] }
+//
+// .env-এ (secret কখনো share করবেন না):
+// DB_CONNECTION=sqlite
+// DATABASE_URL=sqlite://storage/app/database.sqlite?mode=rwc

@@ -1,0 +1,51 @@
+// Class 36-এর মূল অংশ (আসল DemoShop app-এ final demo চালিয়ে যাচাই করা,
+// laravel-rust 0.3.0 beta)। নতুন feature নয় — পুরো দোকানের শেষ পরীক্ষা।
+// সব account, order, টাকা নমুনা demo data। Password/token এখানে নেই।
+
+// 1) তিনটা process চালু করুন (তিনটা terminal-এ)
+// laravel serve
+// laravel queue:work
+// laravel reverb:start
+
+// 2) Guest ক্রেতা — দোকান ঘোরা (login ছাড়া)
+curl "http://127.0.0.1:8000/shop?q=shoe"          # total 2
+curl "http://127.0.0.1:8000/shop?category_id=3"   # Electronics, total 4
+curl http://127.0.0.1:8000/products/24            # Water Bottle, 450 taka
+
+// 3) Cart, register, checkout (browser-এ সহজ, CSRF নিজে থেকে)
+// Water Bottle x2 + Travel Mug x1 = subtotal 1450 taka
+// Register-এর পর guest cart থাকে; checkout-এ coupon DEMO10:
+// subtotal 1450, discount 145, delivery 60, total 1365 taka (COD)
+// Order-এর পর jobs table-এ confirmation job 1টা, worker চালালে 0টা
+// (MAIL_MAILER=log — আসল email যায় না, notification তৈরি হয়)
+
+// 4) Admin status বদল
+// Admin login করে order confirmed করুন (ধাপ লাফ দেওয়া যায় না)
+// Customer unread 1 থেকে 2; Reverb চালু থাকলে live broadcast-ও যায়
+
+// 5) API token (mobile app-এর দরজা)
+curl -X POST http://127.0.0.1:8000/api/v1/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"final@example.com","password":"...","device_name":"final-demo"}'
+# উত্তর 201, abilities ["read"] — token মান লুকিয়ে রাখুন
+curl http://127.0.0.1:8000/api/v1/me -H "Authorization: Bearer <token>"
+curl http://127.0.0.1:8000/api/v1/my-orders -H "Authorization: Bearer <token>"
+curl http://127.0.0.1:8000/api/v1/products       # token ছাড়া, total 16
+curl -X POST http://127.0.0.1:8000/api/v1/logout -H "Authorization: Bearer <token>"
+# logout-এর পর একই token-এ me ডাকলে 401
+
+// 6) Admin হিসাব ও পরীক্ষা
+// /admin/stats — delivered-ই আসল আয়, pipeline শুধু আশা
+cargo test    # 13 passed
+
+// 7) Demo data পরিষ্কার (পরীক্ষার order/user মুছে হিসাব মেলানো)
+sqlite3 storage/app/database.sqlite \
+  "select (select count(*) from products),(select count(*) from users),\
+          (select count(*) from orders);"
+# products 16, users 4, orders 9 — আগের হিসাবের সঙ্গে একই
+
+// মনে রাখুন:
+// - Payment gateway নেই (শুধু COD), email log driver, SQLite, local storage
+// - পরের শেখা: নিজের project, payment sandbox, PostgreSQL, object storage
+// - Beta (0.x): 1.0 এলে upgrade guide পড়ে, test চালিয়ে, তারপর update
+// - চাকরি/আয়ের guarantee নেই — portfolio সৎভাবে, demo লেখা আগে

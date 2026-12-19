@@ -1,0 +1,237 @@
+// Class 20-এর মূল অংশ (আসল app-এ চালিয়ে যাচাই করা)
+
+// 1) database/seeders/demo_shop.rs — 5 category, 16 demo product
+// update_or_create নাম মিলিয়ে খোঁজে: থাকলে update, না থাকলে তৈরি।
+// বারবার চালালেও duplicate নয়; তবে দাম ও stock seed-এর মানে ফিরে যাবে।
+#[seeder(without_events)]
+pub async fn demo_shop() -> laravel::Result<()> {
+    let mut category_ids = Vec::new();
+    for name in ["Shoes", "Fashion", "Electronics", "Bags", "Home"] {
+        let category = Category::update_or_create(
+            Category::name.eq(name),
+            create!(Category { .. }),
+        )
+        .await?;
+        category_ids.push(category.id);
+    }
+
+    // (name, price, stock, category index, demo image path)
+    // সব দাম integer টাকায়, সব data নমুনা (Demo)।
+    let products: [(&str, i64, i64, usize, Option<&str>); 16] = [
+        ("Running Shoes (Demo)", 2290, 15, 0, None),
+        ("Formal Shoes (Demo)", 2890, 20, 0, Some("products/demo-formal-shoes.jpg")),
+        ("Sneakers (Demo)", 1990, 30, 0, None),
+        ("Cotton T-Shirt (Demo)", 650, 120, 1, None),
+        ("Leather Wallet (Demo)", 990, 80, 1, None),
+        ("Sunglasses (Demo)", 790, 45, 1, None),
+        ("Hoodie (Demo)", 1450, 40, 1, Some("products/demo-hoodie.jpg")),
+        ("Smart Watch (Demo)", 3990, 42, 2, None),
+        ("Wireless Earbuds (Demo)", 1890, 60, 2, None),
+        ("Bluetooth Speaker (Demo)", 2490, 25, 2, Some("products/demo-speaker.jpg")),
+        ("Power Bank (Demo)", 1290, 70, 2, None),
+        ("Backpack (Demo)", 1590, 35, 3, None),
+        ("Tote Bag (Demo)", 850, 55, 3, None),
+        ("Travel Mug (Demo)", 550, 90, 4, None),
+        ("Desk Lamp (Demo)", 1150, 28, 4, Some("products/demo-desk-lamp.jpg")),
+        ("Water Bottle (Demo)", 450, 150, 4, None),
+    ];
+
+    for (name, price, stock, category, image) in products {
+        let category_id = Some(category_ids[category]);
+        match image {
+            // ছবি থাকলে image_path-সহ update; না থাকলে image_path ছোঁয়া হয় না,
+            // যাতে admin-এর upload করা ছবি seeder আবার চালালে মুছে না যায়।
+            Some(path) => {
+                Product::update_or_create(
+                    Product::name.eq(name),
+                    create!(Product {
+                        price, stock, category_id,
+                        image_path: Some(path.to_string()),
+                        ..
+                    }),
+                )
+                .await?;
+            }
+            None => {
+                Product::update_or_create(
+                    Product::name.eq(name),
+                    create!(Product { price, stock, category_id, .. }),
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+// Demo ছবির file নিজে বানিয়ে storage/app/public/products/ folder-এ রাখুন
+// (demo-formal-shoes.jpg, demo-hoodie.jpg, demo-speaker.jpg, demo-desk-lamp.jpg)।
+// অন্যের ছবি অনুমতি ছাড়া ব্যবহার করবেন না।
+
+// 2) src/http/handlers/categories.rs — admin category CRUD
+// নাম unique: একই নামে দুটি category হবে না।
+#[laravel::input(fills = Category)]
+#[validate(anyone)]
+pub struct StoreCategory {
+    #[validate(required, min_length(3), max_length(255), unique(Category::name))]
+    pub name: String,
+}
+
+pub async fn admin_index() -> laravel::Result<Page> {
+    let categories = Category::query()
+        .with_count(Category::products)
+        .order_by(Category::id)
+        .get()
+        .await?;
+    let rows: Vec<serde_json::Value> = categories
+        .iter()
+        .map(|category| {
+            serde_json::json!({
+                "id": category.id,
+                "name": category.name,
+                "products_count": category.products.count(),
+            })
+        })
+        .collect();
+    Ok(inertia::render(
+        "AdminCategories",
+        props! { shopName => "DemoShop", categories => rows },
+    ))
+}
+
+pub async fn store_web(Valid(form): Valid<StoreCategory>) -> laravel::Result<Redirect> {
+    let category = create!(Category { ..&form }).await?;
+    inertia::flash("toast", format!("Category {} created", category.name))?;
+    Ok(Redirect::to("/admin/categories"))
+}
+
+#[laravel::input(fills = Category)]
+#[validate(anyone)]
+pub struct UpdateCategory {
+    #[validate(required, min_length(3), max_length(255))]
+    pub name: String,
+}
+
+pub async fn update_web(
+    mut category: Category,
+    Valid(form): Valid<UpdateCategory>,
+) -> laravel::Result<Redirect> {
+    // অন্য category-র একই নাম থাকলে বদলানো যাবে না।
+    let duplicate = Category::query()
+        .filter(Category::name.eq(&form.name))
+        .first()
+        .await?;
+    if let Some(other) = duplicate {
+        if other.id != category.id {
+            inertia::flash(
+                "toast",
+                format!("{} name already exists, rename cancelled", form.name),
+            )?;
+            return Ok(Redirect::to("/admin/categories"));
+        }
+    }
+    laravel::model::update!(category { ..&form }).await?;
+    inertia::flash("toast", format!("Category renamed to {}", category.name))?;
+    Ok(Redirect::to("/admin/categories"))
+}
+
+pub async fn destroy_web(mut category: Category) -> laravel::Result<Redirect> {
+    // Product থাকা category মোছা যাবে না — আগে product সরাতে হবে।
+    category.load(Category::products).await?;
+    if !category.products.is_empty() {
+        inertia::flash(
+            "toast",
+            format!(
+                "{} has {} products, move them first, delete cancelled",
+                category.name,
+                category.products.len()
+            ),
+        )?;
+        return Ok(Redirect::to("/admin/categories"));
+    }
+    let name = category.name.clone();
+    category.delete().await?;
+    inertia::flash("toast", format!("Category {name} deleted"))?;
+    Ok(Redirect::to("/admin/categories"))
+}
+
+// 3) src/http/handlers/shop.rs — home page handler
+pub async fn home() -> laravel::Result<Page> {
+    let categories = Category::query()
+        .with_count(Category::products)
+        .order_by(Category::id)
+        .get()
+        .await?;
+    let category_rows: Vec<Value> = categories
+        .iter()
+        .map(|category| {
+            json!({
+                "id": category.id,
+                "name": category.name,
+                "products_count": category.products.count(),
+            })
+        })
+        .collect();
+    // সর্বশেষ 8টি product (বড় id আগে), category-সহ একসঙ্গে আনা।
+    let latest = Product::query()
+        .with(Product::category)
+        .order_by(Product::id.desc())
+        .limit(8)
+        .get()
+        .await?;
+    Ok(inertia::render(
+        "Home",
+        props! {
+            shopName => "DemoShop",
+            categories => category_rows,
+            latestProducts => latest,
+        },
+    ))
+}
+
+// 4) src/http/middleware/handle_inertia_requests.rs — shared auth prop
+// শুধু id, নাম, role — password hash কখনো browser-এ পাঠানো হয় না।
+async fn share(&self, request: &Request) -> laravel::Result<Props> {
+    let user: Option<User> = request.user().await?;
+    let auth_user = user.map(|user| {
+        json!({ "id": user.id, "name": user.name, "role": user.role })
+    });
+    Ok(props! {
+        name => laravel::config().app.name.clone(),
+        status => request.session().ok().and_then(|session| session.get::<String>("status")),
+        auth => json!({ "user": auth_user }),
+    })
+}
+
+// 5) src/routes/web.rs — home ও admin category route
+// route.get("/", shop::home);
+// route.middleware((Authenticate, ensure_admin)).group(|route| {
+//     // ... আগের admin product route-গুলো
+//     route.get("/admin/categories", categories::admin_index);
+//     route.post("/admin/categories", categories::store_web);
+//     route.post("/admin/categories/{category}/update", categories::update_web);
+//     route.post("/admin/categories/{category}/delete", categories::destroy_web);
+// });
+
+// 6) resources/js/layouts/ShopLayout.tsx — role অনুযায়ী navigation (মূল অংশ)
+// const { auth } = usePage().props;
+// const user = auth?.user ?? null;
+// Guest: Login, Register | Customer: নাম (role), Dashboard, Logout
+// Admin: তার উপর Categories, Add Product
+// Cart এখন placeholder (Class 24-এ আসল cart) — link নয়, শুধু লেখা।
+// Button লুকানো নিরাপত্তা নয়, আসল পাহারা server-এর middleware-এ।
+
+// 7) resources/js/pages/Home.tsx ও AdminCategories.tsx
+// Home: স্বাগতম বার্তা, category তালিকা সংখ্যাসহ, সর্বশেষ product কার্ড
+// (ছবি থাকলে /storage/... ছবি, না থাকলে নামের প্রথম অক্ষরের বাক্স)।
+// AdminCategories: নতুন category form (errors.name দেখায়), প্রতিটা
+// category-র নাম বদলের form আর মোছার form (confirm সহ), toast বার্তা।
+
+// পরীক্ষা (terminal/browser-এ):
+// laravel db:seed demo_shop
+// laravel db:seed demo_shop        (counts একই: products 16, categories 5)
+// curl -s http://127.0.0.1:8000/api/categories
+// curl -s http://127.0.0.1:8000/  (home props: categories ও latestProducts)
+// Admin login করে /admin/categories — Garden তৈরি, নাম বদল, মোছা;
+// একই নাম আবার দিলে 422; Shoes মোছার চেষ্টা আটকাবে।
+// Customer login করে /admin/categories — 403। Login ছাড়া — login page।
+// আসল data-তে demo seeder চালাবেন না, দাম ও stock বদলে যাবে।

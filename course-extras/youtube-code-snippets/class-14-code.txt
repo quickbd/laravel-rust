@@ -1,0 +1,153 @@
+// Class 14-এর মূল অংশ (আসল app-এ চালিয়ে যাচাই করা)
+
+// database/migrations/..._create_categories_table.rs
+use laravel::db::Transaction;
+
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .create("categories", |table| {
+            table.id();
+            table.string("name");
+            table.timestamps();
+        })
+        .await
+}
+
+// database/migrations/..._add_category_id_to_products_table.rs
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .alter("products", |table| {
+            table
+                .foreign_id("category_id")
+                .nullable()
+                .constrained()
+                .null_on_delete();
+        })
+        .await
+}
+
+// src/models/category.rs
+use laravel::model::{HasMany, model};
+use laravel::time::Timestamp;
+use crate::models::Product;
+
+#[model]
+pub struct Category {
+    pub id: i64,
+    pub name: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+
+    #[has_many]
+    pub products: HasMany<Product>,
+}
+
+// src/models/product.rs (যোগ করা অংশ)
+// pub category_id: Option<i64>,   // #[default] সহ
+// #[belongs_to]
+// pub category: BelongsTo<Option<Category>>,
+
+// src/http/handlers/categories.rs
+use laravel::model::create;
+use laravel::prelude::*;
+use crate::models::Category;
+
+#[laravel::input(fills = Category)]
+#[validate(anyone)]
+pub struct StoreCategory {
+    #[validate(required, min_length(3), max_length(255))]
+    pub name: String,
+}
+
+pub async fn store_api(
+    Valid(form): Valid<StoreCategory>,
+) -> laravel::Result<laravel::http::Created<serde_json::Value>> {
+    let category = create!(Category { ..&form }).await?;
+    Ok(laravel::http::Created(serde_json::json!({
+        "message": "Category saved to the database",
+        "id": category.id,
+        "name": category.name,
+        "demo": true,
+    })))
+}
+
+pub async fn index_api() -> laravel::Result<Json<serde_json::Value>> {
+    let categories = Category::query()
+        .with_count(Category::products)
+        .order_by(Category::id)
+        .get()
+        .await?;
+    let rows: Vec<serde_json::Value> = categories
+        .iter()
+        .map(|category| {
+            serde_json::json!({
+                "id": category.id,
+                "name": category.name,
+                "products_count": category.products.count(),
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "count": rows.len(),
+        "categories": rows,
+        "demo": true,
+    })))
+}
+
+pub async fn show_api(category: Category) -> laravel::Result<Json<serde_json::Value>> {
+    let mut category = category;
+    category.load(Category::products).await?;
+    Ok(Json(serde_json::json!({
+        "id": category.id,
+        "name": category.name,
+        "products_count": category.products.len(),
+        "products": &*category.products,
+        "demo": true,
+    })))
+}
+
+pub async fn destroy_api(category: Category) -> laravel::Result<Json<serde_json::Value>> {
+    let (id, name) = (category.id, category.name.clone());
+    category.delete().await?;
+    Ok(Json(serde_json::json!({
+        "message": "Category deleted",
+        "id": id,
+        "name": name,
+        "demo": true,
+    })))
+}
+
+// products.rs-এ যোগ করা অংশ:
+// StoreProduct ও UpdateProduct-এ:
+//     #[validate(exists(Category::id))]
+//     pub category_id: Option<i64>,
+//
+// তালিকায় eager loading:
+//     let products = Product::query()
+//         .with(Product::category)
+//         .order_by(Product::id)
+//         .get()
+//         .await?;
+//
+// এক product-এ load:
+//     product.load(Product::category).await?;
+//
+// Routes (api.rs):
+// route.get("/categories", categories::index_api);
+// route.post("/categories", categories::store_api);
+// route.get("/categories/{category}", categories::show_api);
+// route.delete("/categories/{category}", categories::destroy_api);
+//
+// পরীক্ষা (terminal-এ):
+// laravel make:migration create_categories_table
+// laravel make:migration add_category_id_to_products_table
+// laravel migrate
+// curl -s -X POST http://127.0.0.1:8000/api/categories -H "Content-Type: application/json" -d "{\"name\":\"Shoes\"}"
+// curl -s -X PATCH http://127.0.0.1:8000/api/products/1 -H "Content-Type: application/json" -d "{\"name\":\"Running Shoes (Demo)\",\"price\":2290,\"stock\":15,\"category_id\":1}"
+// curl -s http://127.0.0.1:8000/products/1
+// curl -s http://127.0.0.1:8000/api/products
+// curl -s http://127.0.0.1:8000/api/categories
+// curl -s http://127.0.0.1:8000/api/categories/2
+// curl -s -i -X PATCH http://127.0.0.1:8000/api/products/1 -H "Content-Type: application/json" -d "{\"name\":\"Running Shoes (Demo)\",\"price\":2290,\"stock\":15,\"category_id\":99}"
+// sqlite3 storage/app/database.sqlite "select products.id, products.name, categories.name from products left join categories on categories.id = products.category_id order by products.id;"
+

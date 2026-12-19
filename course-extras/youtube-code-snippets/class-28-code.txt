@@ -1,0 +1,402 @@
+// Class 28-এর মূল অংশ (আসল app-এ versioned API, token guard, abilities চালিয়ে যাচাই করা)
+// আগে: cargo add sha2 hex
+
+// database/migrations/..._create_personal_access_tokens_table.rs
+use laravel::db::Transaction;
+
+// Class 28: personal_access_tokens — API token-এর hash থাকে, আসল token নয়।
+// abilities: "read" সবার, admin-এর token-এ "read,admin"।
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .create("personal_access_tokens", |table| {
+            table.id();
+            table.foreign_id("user_id").constrained().cascade_on_delete();
+            table.string("name");
+            table.string("token_hash").unique();
+            table.string("abilities").default("read");
+            table.timestamp("last_used_at").nullable();
+            table.timestamp("expires_at").nullable();
+            table.timestamps();
+        })
+        .await
+}
+
+// src/models/api_token.rs
+use laravel::model::model;
+use laravel::time::Timestamp;
+
+// Class 28: ApiToken model — database-এ শুধু token-এর SHA-256 hash।
+// আসল token login-এর উত্তরে একবারই দেখানো হয়, পরে আর পাওয়া যায় না।
+#[model(table = "personal_access_tokens")]
+pub struct ApiToken {
+    pub id: i64,
+    pub user_id: i64,
+    pub name: String,
+    #[serde(skip)]
+    pub token_hash: String,
+    #[default]
+    pub abilities: String,
+    #[default]
+    pub last_used_at: Option<Timestamp>,
+    #[default]
+    pub expires_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl ApiToken {
+    pub fn can(&self, ability: &str) -> bool {
+        self.abilities.split(',').any(|a| a.trim() == ability)
+    }
+}
+
+// src/http/guards.rs
+use laravel::auth::RequestGuard;
+use laravel::container::singleton;
+use laravel::prelude::*;
+use sha2::{Digest, Sha256};
+
+use crate::models::{ApiToken, User};
+
+// Class 28: bearer token guard — Authorization: Bearer <token> header পড়ে,
+// token-এর SHA-256 hash মিলিয়ে user খোঁজে। Session cookie এখানে চলে না।
+// মেয়াদ শেষ token-এ user পাওয়া যায় না, উত্তর 401।
+#[singleton]
+pub struct ApiTokens;
+
+pub fn hash_token(token: &str) -> String {
+    hex::encode(Sha256::digest(token))
+}
+
+pub async fn current_token(request: &Request) -> laravel::Result<Option<ApiToken>> {
+    let Some(token) = request.bearer_token() else {
+        return Ok(None);
+    };
+    let found = ApiToken::first_where(ApiToken::token_hash.eq(hash_token(token))).await?;
+    Ok(match found {
+        Some(t) if t.expires_at.is_none_or(|e| e > laravel::now().timestamp()) => Some(t),
+        _ => None,
+    })
+}
+
+impl RequestGuard for ApiTokens {
+    type User = User;
+
+    async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+        let Some(token) = current_token(request).await? else {
+            return Ok(None);
+        };
+        User::query()
+            .filter(User::id.eq(token.user_id as u64))
+            .first()
+            .await
+    }
+}
+
+// src/http/handlers/api_v1.rs
+use laravel::auth::Authenticated;
+use laravel::hash::Password;
+use laravel::model::create;
+use laravel::prelude::*;
+use laravel::validation::invalid;
+
+use crate::http::guards::{current_token, hash_token};
+use crate::models::{ApiToken, Category, Order, Product, User};
+
+// Class 28: versioned REST API — সব ঠিকানা /api/v1 দিয়ে শুরু।
+// উত্তরের আকার একই রকম: data, আর তালিকায় meta pagination।
+// পড়া সবার জন্য খোলা; নিজের তথ্য token দিয়ে; লেখা শুধু admin token-এ।
+
+fn product_row(product: &Product) -> serde_json::Value {
+    serde_json::json!({
+        "id": product.id,
+        "name": product.name,
+        "price": product.price,
+        "stock": product.stock,
+        "image_path": product.image_path,
+        "category": product.category.as_ref().map(|c| c.name.clone()),
+    })
+}
+
+#[laravel::query]
+pub struct ProductQuery {
+    #[default]
+    pub q: String,
+    pub category_id: Option<i64>,
+    pub per_page: Option<u64>,
+}
+
+// GET /api/v1/products — খোঁজা, category ছাঁকা, pagination meta-সহ।
+pub async fn products(Query(query): Query<ProductQuery>) -> laravel::Result<Json<serde_json::Value>> {
+    let per_page = query.per_page.unwrap_or(8).clamp(1, 50);
+    let page = Product::query()
+        .with(Product::category)
+        .filter(Product::name.contains(&query.q))
+        .when_some(query.category_id, |q, category_id| {
+            q.filter(Product::category_id.eq(category_id))
+        })
+        .order_by(Product::id.desc())
+        .paginate(per_page)
+        .await?;
+    Ok(Json(serde_json::json!({
+        "data": page.items().iter().map(product_row).collect::<Vec<_>>(),
+        "meta": {
+            "total": page.total(),
+            "per_page": page.per_page(),
+            "current_page": page.current_page(),
+            "last_page": page.last_page(),
+        },
+    })))
+}
+
+// GET /api/v1/products/{product} — একটা product, না পেলে 404।
+pub async fn product(mut product: Product) -> laravel::Result<Json<serde_json::Value>> {
+    product.load(Product::category).await?;
+    Ok(Json(serde_json::json!({ "data": product_row(&product) })))
+}
+
+// GET /api/v1/categories — category তালিকা, product সংখ্যাসহ।
+pub async fn categories() -> laravel::Result<Json<serde_json::Value>> {
+    let categories = Category::query()
+        .with_count(Category::products)
+        .order_by(Category::id)
+        .get()
+        .await?;
+    let rows: Vec<serde_json::Value> = categories
+        .iter()
+        .map(|category| {
+            serde_json::json!({
+                "id": category.id,
+                "name": category.name,
+                "products_count": category.products.count(),
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "data": rows })))
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct ApiLogin {
+    #[transform(lowercase)]
+    #[validate(required, email)]
+    pub email: String,
+    #[validate(required)]
+    pub password: Password,
+    #[validate(max_length(100))]
+    pub device_name: Option<String>,
+}
+
+// POST /api/v1/login — email ও password মিললে নতুন token একবার দেখানো হয়।
+// Database-এ থাকে শুধু hash; abilities role অনুযায়ী, customer read,
+// admin read ও admin। ভুল তথ্যে 422, কোনটা ভুল বলা হয় না।
+pub async fn login(
+    Valid(form): Valid<ApiLogin>,
+) -> laravel::Result<laravel::http::Created<serde_json::Value>> {
+    let user = User::query()
+        .filter(User::email.eq(&form.email))
+        .first()
+        .await?;
+    let Some(user) = user else {
+        invalid!(email => "These credentials do not match our records.");
+    };
+    if !laravel::hash::check(&form.password, &user.password).await {
+        invalid!(email => "These credentials do not match our records.");
+    }
+    let plain = laravel::str::random(40);
+    let abilities = if user.is_admin() { "read,admin" } else { "read" };
+    create!(ApiToken {
+        user_id: user.id as i64,
+        name: form.device_name.clone().unwrap_or_else(|| "api".to_string()),
+        token_hash: hash_token(&plain),
+        abilities: abilities.to_string(),
+    })
+    .await?;
+    Ok(laravel::http::Created(serde_json::json!({
+        "data": {
+            "token": plain,
+            "token_type": "Bearer",
+            "abilities": abilities.split(',').collect::<Vec<_>>(),
+            "user": { "id": user.id, "name": user.name, "email": user.email, "role": user.role },
+        }
+    })))
+}
+
+// GET /api/v1/me — token দিয়ে নিজের পরিচয়, password hash কখনো নয়।
+pub async fn me(user: Authenticated<User>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "data": { "id": user.id, "name": user.name, "email": user.email, "role": user.role }
+    }))
+}
+
+// GET /api/v1/my-orders — শুধু নিজের order, সর্বশেষ আগে।
+pub async fn my_orders(user: Authenticated<User>) -> laravel::Result<Json<serde_json::Value>> {
+    let orders = Order::query()
+        .with_count(Order::items)
+        .filter(Order::user_id.eq(user.id as i64))
+        .order_by(Order::id.desc())
+        .paginate(5)
+        .await?;
+    let rows: Vec<serde_json::Value> = orders
+        .items()
+        .iter()
+        .map(|order| {
+            serde_json::json!({
+                "id": order.id,
+                "status": order.status,
+                "total": order.total,
+                "items_count": order.items.count(),
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "data": rows,
+        "meta": { "total": orders.total(), "current_page": orders.current_page(),
+                  "last_page": orders.last_page() },
+    })))
+}
+
+// POST /api/v1/logout — এই token-টাই বাতিল, এরপর একই token-এ 401।
+pub async fn logout(request: Request) -> laravel::Result<Json<serde_json::Value>> {
+    if let Some(token) = current_token(&request).await? {
+        token.delete().await?;
+    }
+    Ok(Json(serde_json::json!({ "data": { "message": "Token revoked" } })))
+}
+
+#[laravel::input(fills = Product)]
+#[validate(authenticated)]
+pub struct StoreProductApi {
+    #[validate(required, min_length(3), max_length(255))]
+    pub name: String,
+    #[validate(required, min_value(1), max_value(1000000))]
+    pub price: i64,
+    #[validate(required, min_value(0), max_value(10000))]
+    pub stock: i64,
+    #[validate(required, exists(Category::id))]
+    pub category_id: Option<i64>,
+}
+
+// POST /api/v1/products — শুধু admin token, সফল হলে 201।
+pub async fn store_product(
+    Valid(form): Valid<StoreProductApi>,
+) -> laravel::Result<laravel::http::Created<serde_json::Value>> {
+    let mut product = create!(Product { ..&form }).await?;
+    product.load(Product::category).await?;
+    Ok(laravel::http::Created(
+        serde_json::json!({ "data": product_row(&product) }),
+    ))
+}
+
+// PATCH /api/v1/products/{product} — শুধু admin token।
+pub async fn update_product(
+    mut product: Product,
+    Valid(form): Valid<StoreProductApi>,
+) -> laravel::Result<Json<serde_json::Value>> {
+    laravel::model::update!(product { ..&form }).await?;
+    product.load(Product::category).await?;
+    Ok(Json(serde_json::json!({ "data": product_row(&product) })))
+}
+
+// DELETE /api/v1/products/{product} — শুধু admin token, ছবির file-সহ মোছা।
+pub async fn destroy_product(
+    product: Product,
+) -> laravel::Result<Json<serde_json::Value>> {
+    let (id, name) = (product.id, product.name.clone());
+    if let Some(path) = &product.image_path {
+        laravel::storage::disk("public")?.delete(path).await?;
+    }
+    product.delete().await?;
+    Ok(Json(serde_json::json!({
+        "data": { "message": "Product deleted", "id": id, "name": name }
+    })))
+}
+
+// src/routes/api.rs
+use laravel::auth::Authenticate;
+use laravel::prelude::*;
+
+use crate::http::guards::ApiTokens;
+use crate::http::handlers::{api_v1, categories, products, reports, shop};
+use crate::http::middleware::{ensure_admin, ensure_admin_ability};
+
+pub fn routes(route: &mut Router) {
+    route.get("/version", async || {
+        Json(serde_json::json!({ "laravel": laravel::VERSION }))
+    });
+
+    // Class 28: versioned REST API — নতুন client সবসময় /api/v1 ব্যবহার করবে।
+    // ভবিষ্যতে আকার বদলালে /api/v2 আসবে, v1 পুরনো app-এর জন্য থেকে যাবে।
+    route.prefix("/v1").group(|route| {
+        // পড়া সবার জন্য খোলা।
+        route.get("/products", api_v1::products);
+        route.get("/products/{product}", api_v1::product);
+        route.get("/categories", api_v1::categories);
+        // Token নেওয়া: email ও password দিয়ে।
+        route.post("/login", api_v1::login);
+        // Bearer token লাগবে — token না থাকলে 401।
+        route
+            .middleware(Authenticate::via::<ApiTokens>())
+            .group(|route| {
+                route.get("/me", api_v1::me);
+                route.get("/my-orders", api_v1::my_orders);
+                route.post("/logout", api_v1::logout);
+                // লেখা শুধু admin — customer token-এ 403।
+                route.middleware((ensure_admin, ensure_admin_ability)).group(|route| {
+                    route.post("/products", api_v1::store_product);
+                    route.patch("/products/{product}", api_v1::update_product);
+                    route.delete("/products/{product}", api_v1::destroy_product);
+                });
+            });
+    });
+
+    // পুরনো unversioned ঠিকানা: পড়া এখনো খোলা (deprecated — নতুন কাজে v1),
+    // কিন্তু লেখার route-গুলো Class 28 থেকে admin token ছাড়া চলবে না।
+    // Class 17-এর সীমাবদ্ধতা, খোলা API write, এখানেই বন্ধ হলো।
+    route.get("/products", products::index_api);
+    route.get("/products/{product}", shop::product_json);
+    route.get("/search", shop::search);
+    route.post("/cart/add", shop::cart_add);
+    route.get("/products-list", products::index_query);
+    route.get("/categories", categories::index_api);
+    route.get("/categories/{category}", categories::show_api);
+    route.get("/reports/products", reports::products_summary);
+    route
+        .middleware((Authenticate::via::<ApiTokens>(), ensure_admin))
+        .group(|route| {
+            route.post("/products", products::store_api);
+            route.patch("/products/{product}", products::update_api);
+            route.delete("/products/{product}", products::destroy_api);
+            route.post("/categories", categories::store_api);
+            route.delete("/categories/{category}", categories::destroy_api);
+            route.post("/demo/transaction-success", reports::transaction_success);
+            route.post("/demo/transaction-rollback", reports::transaction_rollback);
+        });
+}
+
+// src/http/middleware/admin.rs-এ যোগ করা ability middleware:
+// #[middleware]
+// pub async fn ensure_admin_ability(request: Request, next: Next)
+//     -> laravel::Result<Response> {
+//     match current_token(&request).await? {
+//         Some(token) if token.can("admin") => Ok(next.run(request).await),
+//         _ => laravel::abort!(403),
+//     }
+// }
+// তারপর: laravel migrate
+//
+// Postman: course folder-এর DemoShop-API-v1-Postman-Collection.json
+// import করুন, base_url http://127.0.0.1:8000, Login চালিয়ে
+// data.token কপি করে token variable-এ বসান।
+//
+// পরীক্ষা (terminal বা Postman-এ, সব demo data):
+// curl http://127.0.0.1:8000/api/v1/products?per_page=3
+// curl "http://127.0.0.1:8000/api/v1/products?q=shoe"
+// curl http://127.0.0.1:8000/api/v1/me            (token ছাড়া 401)
+// curl -X POST http://127.0.0.1:8000/api/v1/login -H "Content-Type: application/json" -d "{\"email\":\"আপনার demo email\",\"password\":\"আপনার demo password\",\"device_name\":\"postman-demo\"}"
+// curl http://127.0.0.1:8000/api/v1/me -H "Authorization: Bearer <token>"
+// curl http://127.0.0.1:8000/api/v1/my-orders -H "Authorization: Bearer <token>"
+// customer token-এ POST /api/v1/products — 403
+// admin token-এ POST /api/v1/products — 201, PATCH 200, DELETE 200
+// POST /api/v1/logout-এর পর একই token-এ /me — 401
+// Token কারো সঙ্গে share করবেন না; আসল password শেখার app-এ নয়।

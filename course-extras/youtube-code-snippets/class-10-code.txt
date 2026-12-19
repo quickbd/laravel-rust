@@ -1,0 +1,50 @@
+// src/http/handlers/products.rs
+#[laravel::input]
+#[validate(anyone)]
+pub struct StoreProduct {
+    #[validate(required, min_length(3), max_length(255))]
+    pub name: String,
+    #[validate(required, min_value(1), max_value(1000000))]
+    pub price: i64,
+    #[validate(required, min_value(0), max_value(10000))]
+    pub stock: i64,
+    #[validate(required, email, max_length(255))]
+    pub seller_email: String,
+    #[validate(max_length(1000))]
+    pub description: Option<String>,
+}
+
+pub async fn create() -> Page {
+    inertia::render("CreateProduct", props! { shopName => "DemoShop" })
+}
+
+pub async fn store(Valid(form): Valid<StoreProduct>) -> laravel::Result<Redirect> {
+    inertia::flash(
+        "toast",
+        format!("Validation passed for {} (demo only, not saved yet)", form.name),
+    )?;
+    Ok(Redirect::to("/products/create"))
+}
+
+// src/routes/web.rs
+route.get("/products/create", products::create);
+route.post("/products", products::store);
+
+// resources/js/pages/CreateProduct.tsx
+<Form action="/products" method="post">
+    {({ errors, processing }) => (
+        <>
+            <label htmlFor="name">Product name</label>
+            <input id="name" name="name" />
+            {errors.name && <p>{errors.name}</p>}
+
+            <label htmlFor="price">Price (taka)</label>
+            <input id="price" name="price" type="number" />
+            {errors.price && <p>{errors.price}</p>}
+
+            <button type="submit" disabled={processing}>
+                {processing ? 'Checking...' : 'Validate product'}
+            </button>
+        </>
+    )}
+</Form>

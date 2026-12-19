@@ -1,0 +1,179 @@
+// Class 21-এর মূল অংশ (আসল app-এ চালিয়ে যাচাই করা)
+
+// src/http/handlers/products.rs — admin product management
+// ── Class 21: Admin product management ──────────────────────────────
+// এক জায়গা থেকে সব product: খোঁজা, category ছাঁকা, stock অবস্থা,
+// পাতায় পাতায় ভাগ (pagination)। সব route admin middleware-এর ভেতরে।
+
+#[laravel::query]
+pub struct AdminProductQuery {
+    #[default]
+    pub q: String,
+    pub category_id: Option<i64>,
+    #[default]
+    pub stock: String,
+}
+
+// stock অবস্থা server-এ হিসাব: 0 হলে শেষ, 5 বা কম হলে কম, নইলে ঠিক আছে।
+fn stock_status(stock: i64) -> &'static str {
+    if stock <= 0 {
+        "out"
+    } else if stock <= 5 {
+        "low"
+    } else {
+        "ok"
+    }
+}
+
+pub async fn admin_index(Query(query): Query<AdminProductQuery>) -> laravel::Result<Page> {
+    let stock_filter = query.stock.clone();
+    let page = Product::query()
+        .with(Product::category)
+        .filter(Product::name.contains(&query.q))
+        // when_some: category বাছাই থাকলেই শর্ত, না থাকলে সব।
+        .when_some(query.category_id, |q, category_id| {
+            q.filter(Product::category_id.eq(category_id))
+        })
+        .when(stock_filter == "out", |q| q.filter(Product::stock.eq(0)))
+        .when(stock_filter == "low", |q| {
+            q.filter(Product::stock.between(1, 5))
+        })
+        .order_by(Product::id.desc())
+        .paginate(8)
+        .await?;
+    let rows: Vec<serde_json::Value> = page
+        .items()
+        .iter()
+        .map(|product| {
+            serde_json::json!({
+                "id": product.id,
+                "name": product.name,
+                "price": product.price,
+                "stock": product.stock,
+                "stock_status": stock_status(product.stock),
+                "image_path": product.image_path,
+                "category": product.category.as_ref().map(|c| c.name.clone()),
+            })
+        })
+        .collect();
+    let categories = Category::query().order_by(Category::id).get().await?;
+    Ok(inertia::render(
+        "AdminProducts",
+        props! {
+            shopName => "DemoShop",
+            products => rows,
+            categories => categories,
+            filters => serde_json::json!({
+                "q": query.q,
+                "category_id": query.category_id,
+                "stock": query.stock,
+            }),
+            pagination => serde_json::json!({
+                "total": page.total(),
+                "per_page": page.per_page(),
+                "current_page": page.current_page(),
+                "last_page": page.last_page(),
+            }),
+        },
+    ))
+}
+
+// Class 21: admin create form — category বাছাই + ছবি একই form-এ।
+// ছবি optional: না দিলেও product তৈরি হবে, পরে edit থেকে দেওয়া যাবে।
+#[laravel::input(fills = Product)]
+#[validate(authenticated)]
+pub struct StoreProductAdmin {
+    #[validate(required, min_length(3), max_length(255))]
+    pub name: String,
+    #[validate(required, min_value(1), max_value(1000000))]
+    pub price: i64,
+    #[validate(required, min_value(0), max_value(10000))]
+    pub stock: i64,
+    #[validate(required, exists(Category::id))]
+    pub category_id: Option<i64>,
+    #[fill(skip)]
+    #[validate(image, max_kilobytes(2048))]
+    pub image: Option<laravel::http::UploadedFile>,
+}
+
+pub async fn store_admin(Valid(form): Valid<StoreProductAdmin>) -> laravel::Result<Redirect> {
+    let mut product = create!(Product { ..&form }).await?;
+    if let Some(image) = &form.image {
+        let path = image.store("products").disk("public").await?;
+        laravel::model::update!(product { image_path: Some(path) }).await?;
+    }
+    inertia::flash(
+        "toast",
+        format!("Saved {} (id {}) to the database", product.name, product.id),
+    )?;
+    Ok(Redirect::to("/admin/products"))
+}
+
+// Class 21: admin edit — দাম, stock, category, ছবি বদল এক form-এ।
+// ছবি না দিলে পুরনো ছবি থাকে; দিলে নতুন বসে, পুরনো file মোছে।
+#[laravel::input(fills = Product)]
+#[validate(authenticated)]
+pub struct UpdateProductAdmin {
+    #[validate(required, min_length(3), max_length(255))]
+    pub name: String,
+    #[validate(required, min_value(1), max_value(1000000))]
+    pub price: i64,
+    #[validate(required, min_value(0), max_value(10000))]
+    pub stock: i64,
+    #[validate(required, exists(Category::id))]
+    pub category_id: Option<i64>,
+    #[fill(skip)]
+    #[validate(image, max_kilobytes(2048))]
+    pub image: Option<laravel::http::UploadedFile>,
+}
+
+pub async fn update_admin(
+    mut product: Product,
+    Valid(form): Valid<UpdateProductAdmin>,
+) -> laravel::Result<Redirect> {
+    laravel::model::update!(product { ..&form }).await?;
+    if let Some(image) = &form.image {
+        let path = image.store("products").disk("public").await?;
+        let old_path = product.image_path.clone();
+        laravel::model::update!(product { image_path: Some(path) }).await?;
+        if let Some(old) = old_path {
+            laravel::storage::disk("public")?.delete(&old).await?;
+        }
+    }
+    inertia::flash(
+        "toast",
+        format!("Updated {} (id {})", product.name, product.id),
+    )?;
+    Ok(Redirect::to("/admin/products"))
+}
+
+// src/routes/web.rs — admin group-এর ভেতরে (Authenticate + ensure_admin):
+// route.get("/admin/products", products::admin_index);
+// route.get("/products/create", products::create);
+// route.post("/products", products::store_admin);
+// route.get("/products/{product}/edit", products::edit);
+// route.post("/products/{product}/update", products::update_admin);
+// route.post("/products/{product}/delete", products::destroy);
+// create আর edit handler categories তালিকা prop পাঠায়,
+// destroy মোছার পর /admin/products-এ ফেরত যায়, ছবির file-ও মোছে।
+
+// Page: resources/js/pages/AdminProducts.tsx
+// খোঁজার form (q, category_id, stock — GET), তালিকা ছবি/category/দাম/
+// stock badge-সহ (out লাল, low হলুদ, ok সবুজ), Edit link,
+// Delete form confirmation-সহ, pagination link শর্ত ধরে রেখে।
+// CreateProduct.tsx: নাম, category select, দাম, stock, ছবি (optional),
+// একই multipart form। EditProduct.tsx: পুরনো তথ্য ভরা, category select,
+// নতুন ছবি optional — না দিলে পুরনোটাই থাকে।
+// ShopLayout: admin মেনুতে Products আর Categories link।
+
+// পরীক্ষা (browser বা curl-এ):
+// 1. Login ছাড়া /admin/products — login page (302); customer — 403;
+//    admin — 200, total 16, প্রতি পাতায় 8, মোট 2 পাতা
+// 2. ?q=shoe দিলে total 2; Shoes category বাছলে total 3
+// 3. Admin হয়ে Demo Cap যোগ করুন: দাম 590, stock 3, Fashion, demo ছবি
+//    stock=low ছাঁকলে শুধু Demo Cap; category ছাড়া/দাম 0/ভুয়া ছবিতে 422
+// 4. Edit করে দাম 490, stock 0 — stock=out তালিকায় আসবে, ছবি থাকবে
+// 5. নতুন ছবি দিয়ে edit — পুরনো file মুছে যাবে
+// 6. Customer যোগ/মোছার চেষ্টা 403; admin delete-এ row ও ছবি দুটোই যাবে,
+//    products মোট আবার 16
+// নিজের ব্যক্তিগত ছবি শেখার app-এ তুলবেন না — public ছবি সবাই দেখতে পারে।

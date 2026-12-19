@@ -1,0 +1,234 @@
+// Class 30-এর মূল অংশ (আসল app-এ scheduler, cache, rate limit চালিয়ে যাচাই করা)
+// .env-তে: CACHE_STORE=database (সব process একই কপি ও rate-limit হিসাব দেখে)
+
+
+// src/console/shop_daily_maintenance.rs
+use laravel::console::{Console, command};
+use laravel::model::create;
+
+use crate::models::{ApiToken, AppNotification, Coupon, Product, User};
+
+/// Class 30: প্রতিদিনের দোকান-পরিষ্কার — scheduler প্রতিদিন 02:00 UTC
+/// (ঢাকায় সকাল 8টা) এই command চালায়। হাতে পরীক্ষা করতে সরাসরিও চালানো যায়:
+/// laravel shop:daily-maintenance
+#[command("shop:daily-maintenance")]
+pub async fn shop_daily_maintenance(console: &mut Console) -> laravel::Result<()> {
+    let summary = run_daily_maintenance().await?;
+    console.info(summary);
+    Ok(())
+}
+
+pub async fn run_daily_maintenance() -> laravel::Result<String> {
+    // 1) মেয়াদ শেষ coupon নিজে থেকে বন্ধ — checkout-এ এমনিতেই আটকায়,
+    //    তবু তালিকা পরিষ্কার থাকলে admin-এর হিসাব সহজ।
+    let mut coupons_off = 0;
+    for mut coupon in Coupon::all().await? {
+        let expired = coupon
+            .expires_at
+            .is_some_and(|expires_at| expires_at < laravel::now().timestamp());
+        if expired && coupon.is_active {
+            laravel::model::update!(coupon { is_active: false }).await?;
+            coupons_off += 1;
+        }
+    }
+
+    // 2) মেয়াদ শেষ API token মুছে ফেলা — guard এমনিতেই 401 দেয়,
+    //    তবু মরা token table-এ জমিয়ে রাখা ভালো অভ্যাস নয়।
+    let mut tokens_removed = 0;
+    for token in ApiToken::all().await? {
+        let expired = token
+            .expires_at
+            .is_some_and(|expires_at| expires_at < laravel::now().timestamp());
+        if expired {
+            token.delete().await?;
+            tokens_removed += 1;
+        }
+    }
+
+    // 3) কম stock-এর খবর admin-দের notification-এ — তবে আগেরটা
+    //    unread থাকলে আবার নয়, নইলে প্রতিদিন একই খবরে ভরে যাবে।
+    let low_stock: Vec<Product> = Product::query()
+        .filter(Product::stock.le(15))
+        .order_by(Product::stock)
+        .get()
+        .await?;
+    let mut notified = 0;
+    if !low_stock.is_empty() {
+        let names = low_stock
+            .iter()
+            .map(|p| format!("{} (stock {})", p.name, p.stock))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let admins = User::query().filter(User::role.eq("admin")).get().await?;
+        for admin in admins {
+            let unread = AppNotification::query()
+                .filter(
+                    AppNotification::user_id.eq(admin.id as i64)
+                        & AppNotification::kind.eq("daily_low_stock")
+                        & AppNotification::read_at.is_null(),
+                )
+                .count()
+                .await?;
+            if unread == 0 {
+                create!(AppNotification {
+                    user_id: admin.id as i64,
+                    kind: "daily_low_stock".to_string(),
+                    title: "কম stock-এর দৈনিক খবর".to_string(),
+                    body: format!("Stock কম: {names}। আবার আনতে হবে কিনা দেখুন।"),
+                    url: Some("/admin/stats".to_string()),
+                })
+                .await?;
+                notified += 1;
+            }
+        }
+    }
+
+    Ok(format!(
+        "Daily maintenance: expired coupons off {coupons_off}, expired tokens removed {tokens_removed}, low-stock products {}, admin notified {notified}",
+        low_stock.len()
+    ))
+}
+
+// src/console/mod.rs — schedule তালিকা
+mod demo_broken_job;
+mod shop_daily_maintenance;
+mod demo_order_confirmation;
+mod inspire;
+
+use laravel::schedule::{self, Schedule};
+
+#[schedule::tasks]
+fn schedule(schedule: &mut Schedule) {
+    schedule.command("inspire").hourly();
+    // Class 30: প্রতিদিন 02:00 UTC (ঢাকায় সকাল 8টা) দোকান-পরিষ্কার —
+    // মেয়াদ শেষ coupon বন্ধ, মরা token মোছা, কম stock-এর খবর admin-কে।
+    // Server-এ একটাই cron লাগে: প্রতি মিনিটে schedule:run।
+    schedule
+        .command("shop:daily-maintenance")
+        .daily_at("02:00")
+        .without_overlapping();
+    // মেয়াদ শেষ cache row ঘণ্টায় ঘণ্টায় পরিষ্কার।
+    schedule.command("cache:prune").hourly();
+}
+// Server-এ একটাই cron entry লাগে:
+// * * * * * cd /path/to/demoshop && ./demoshop schedule:run >> /dev/null 2>&1
+// Local-এ: laravel schedule:list / laravel schedule:run / laravel schedule:work
+
+// src/http/handlers/categories.rs — cache helper
+
+// Class 30: category তালিকা (product সংখ্যাসহ) cache-এ — cache মানে কাছের কপি।
+// Shop/home/API প্রতিবার একই query না চালিয়ে 10 মিনিটের কপি পড়ে।
+// Admin category বা product বদলালেই forget করে কপি ফেলে দেওয়া হয়,
+// নইলে ক্রেতা পুরনো নাম/সংখ্যা দেখবে (stale cache)।
+pub const CATEGORIES_CACHE_KEY: &str = "shop:categories";
+
+pub async fn cached_category_rows() -> laravel::Result<Vec<serde_json::Value>> {
+    cache::remember(CATEGORIES_CACHE_KEY, 10.minutes(), async || {
+        let categories = Category::query()
+            .with_count(Category::products)
+            .order_by(Category::id)
+            .get()
+            .await?;
+        Ok(categories
+            .iter()
+            .map(|category| {
+                serde_json::json!({
+                    "id": category.id,
+                    "name": category.name,
+                    "products_count": category.products.count(),
+                })
+            })
+            .collect())
+    })
+    .await
+}
+
+pub async fn forget_category_cache() -> laravel::Result<()> {
+    cache::forget(CATEGORIES_CACHE_KEY).await?;
+    Ok(())
+}
+
+// ব্যবহার: shop page, home page, API categories — তিনটাই cached_category_rows() পড়ে।
+// Invalidation: category তৈরি/নাম বদল/মোছা আর product তৈরি/বদল/মোছার
+// প্রতিটা handler-এ forget_category_cache().await?; বসানো আছে।
+
+// src/http/handlers/auth.rs — web login rate limit
+pub async fn login(
+    auth: Auth<User>,
+    input: laravel::validation::ValidRequest<Login>,
+) -> laravel::Result<Redirect> {
+    // Class 30: rate limit — একই email ও IP থেকে মিনিটে 5টা ব্যর্থ চেষ্টা।
+    // শুধু ব্যর্থ চেষ্টা গোনা হয়; সফল login-এ হিসাব মুছে যায়।
+    // সীমা পার হলে handler চলেই না, উত্তর 429 Too Many Requests।
+    let (form, request) = input.into_parts();
+    let limit = laravel::rate_limit::Limit::per_minute(5);
+    let key = format!("login:{}|{}", form.email, request.ip());
+    laravel::rate_limit::check(&key, limit).await??;
+    // Wrong email or password: validation error, JSON clients get 422.
+    if let Err(error) = auth
+        .attempt(&form.email, &form.password)
+        .remember(form.remember)
+        .await
+    {
+        laravel::rate_limit::hit(&key, limit).await?;
+        return Err(error);
+    }
+    laravel::rate_limit::clear(&key).await?;
+
+    Ok(Redirect::intended(dashboard, ()))
+}
+
+// src/http/handlers/api_v1.rs — API login rate limit (একই নিয়ম, key আলাদা)
+pub async fn login(
+    input: laravel::validation::ValidRequest<ApiLogin>,
+) -> laravel::Result<laravel::http::Created<serde_json::Value>> {
+    // Class 30: rate limit — একই email ও IP থেকে মিনিটে 5টা ব্যর্থ চেষ্টা।
+    // সফল login গোনা হয় না; সীমা পার হলে 429 আর Retry-After header।
+    let (form, request) = input.into_parts();
+    let limit = laravel::rate_limit::Limit::per_minute(5);
+    let key = format!("api-login:{}|{}", form.email, request.ip());
+    laravel::rate_limit::check(&key, limit).await??;
+    let user = User::query()
+        .filter(User::email.eq(&form.email))
+        .first()
+        .await?;
+    let Some(user) = user else {
+        laravel::rate_limit::hit(&key, limit).await?;
+        invalid!(email => "These credentials do not match our records.");
+    };
+    if !laravel::hash::check(&form.password, &user.password).await {
+        laravel::rate_limit::hit(&key, limit).await?;
+        invalid!(email => "These credentials do not match our records.");
+    }
+    laravel::rate_limit::clear(&key).await?;
+    let plain = laravel::str::random(40);
+    let abilities = if user.is_admin() { "read,admin" } else { "read" };
+    create!(ApiToken {
+
+// src/routes/api.rs — পুরো /api/v1-এ গতি সীমা
+    route
+        .prefix("/v1")
+        // Class 30: API-র গতি সীমা — প্রতি client মিনিটে 60টা request,
+        // উত্তরে X-RateLimit header, পার হলে 429।
+        .middleware(Throttle::per_minute(60).bucket("api-v1"))
+        .group(|route| {
+        // পড়া সবার জন্য খোলা।
+
+// Security checklist (আজ যাচাই করা):
+// - X-Frame-Options: SAMEORIGIN ও X-Content-Type-Options: nosniff
+//   framework নিজে দেয়; curl -I দিয়ে আছে কিনা দেখে নিন।
+// - SQL injection: query builder বাঁধা মান পাঠায়, হাতে SQL জোড়া দেবেন না।
+// - XSS: React ও template লেখা escape করে; safe/Html::raw শুধু বিশ্বাসী HTML-এ।
+// - Secret .env-তে, code-এ নয়, Git-এ নয়; password ও token database-এ hash।
+// - CSRF পাহারা web form-এ; ব্যক্তিগত তথ্য cache করবেন না।
+//
+// পরীক্ষা (terminal/browser-এ, সব demo data):
+// laravel schedule:list
+// laravel schedule:run            (due না থাকলে: No scheduled tasks are due.)
+// laravel shop:daily-maintenance  (দুইবার চালালে দ্বিতীয়বার notified 0)
+// laravel cache:clear && curl http://127.0.0.1:8000/api/v1/categories
+// admin page থেকে category নাম বদলালে categories-এ সঙ্গে সঙ্গে নতুন নাম
+// ভুল password 6 বার login — প্রথম 5টা 422, ষষ্ঠটা 429 + Retry-After
+// curl -i http://127.0.0.1:8000/api/v1/products  (X-RateLimit-Limit: 60)
+// curl -I http://127.0.0.1:8000/shop             (security header দুটো)
+// নিজের আসল password এই পরীক্ষায় ব্যবহার করবেন না — demo account যথেষ্ট।

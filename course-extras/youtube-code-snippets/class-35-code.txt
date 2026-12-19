@@ -1,0 +1,72 @@
+// Class 35-এর মূল অংশ (local production simulation-এ চালিয়ে যাচাই করা,
+// laravel-rust 0.3.0 beta)। আসল server/GitHub-এ কিছু তোলা হয়নি।
+
+// 1) Production checklist (deploy-এর আগে একে একে টিক দিন)
+// [ ] APP_ENV=production, APP_DEBUG=false, নতুন APP_KEY (লুকানো)
+// [ ] APP_URL-এ আসল domain, HTTPS চালু, proxy বিশ্বাস সেট করা
+// [ ] MAIL_MAILER-এ আসল email provider (log নয়)
+// [ ] তিন process চলছে: app, queue:work, reverb:start
+// [ ] Scheduler cron: প্রতি মিনিটে schedule:run, schedule:list যাচাই
+// [ ] /up = 200, /shop = 200, security header দুটো আছে
+// [ ] নেই এমন page-এ 404, stack trace নেই
+// [ ] Login rate limit: ষষ্ঠ ভুল চেষ্টায় 429
+// [ ] failed_jobs তালিকা দেখা হয়েছে, log-এ error খোঁজা হয়েছে
+// [ ] cargo test সব সবুজ (13 passed)
+// [ ] Backup নেওয়া + restore পরীক্ষা করা, অনুলিপি server-এর বাইরে
+
+// 2) Backup (SQLite — দোকান চলা অবস্থাতেই নিরাপদ)
+sqlite3 storage/app/prod.sqlite ".backup backups/demoshop-2026-12-15.sqlite"
+sha256sum backups/demoshop-2026-12-15.sqlite
+// PostgreSQL হলে: pg_dump -Fc -f backups/demoshop.dump "$DATABASE_URL"
+// প্রতিদিন নিজে নিজে নিতে scheduler-এ আরেকটা daily কাজ যোগ করুন,
+// আর backup file server-এর বাইরে পাঠান (অন্য storage / নিজের computer)।
+// Storage-এর upload ছবিও backup-এর অংশ — object storage হলে provider সামলায়।
+
+// 3) Restore পরীক্ষা (মাসে একবার, আলাদা copy-তে)
+cp backups/demoshop-2026-12-15.sqlite backups/restore-test.sqlite
+sqlite3 backups/restore-test.sqlite "PRAGMA integrity_check;"   // ok আসা উচিত
+sqlite3 backups/restore-test.sqlite "select count(*) from products;"
+// পরীক্ষা না করা backup মানে backup-ই নয়।
+
+// 4) Log setting (.env)
+LOG_CHANNEL=stderr,daily
+LOG_LEVEL=info
+LOG_DAILY_DAYS=14
+// stderr log systemd/Cloud ধরে রাখে; daily channel-এ তারিখ নামে file,
+// 14 দিন পর্যন্ত থাকে। Log-এ password/secret কখনো লিখবেন না।
+// সপ্তাহে একবার: log-এ error খোঁজা + failed_jobs তালিকা দেখা।
+
+// 5) Uptime check script (uptime-check.sh, cron-এ প্রতি 5 মিনিট)
+#!/bin/bash
+URL="https://shop.example.com/up"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "$URL")
+if [ "$CODE" != "200" ]; then
+  echo "$(date) DOWN: $URL answered $CODE" >> uptime.log
+  # এখানে নিজের alert পাঠান (email / Telegram / SMS)
+fi
+// cron: */5 * * * * /srv/demoshop/uptime-check.sh
+// বাইরের uptime সেবা ব্যবহার করলে server পুরো মরলেও খবর পাবেন।
+
+// 6) Beta update নিরাপদ পদ্ধতি
+cargo update -p laravel-rust --dry-run   # আগে শুধু দেখুন, বদল নয়
+cargo tree -p laravel-rust --depth 0     # এখন কোন version চলছে
+// নতুন version এলে: 1) backup  2) docs/upgrade.md পড়া
+// 3) আলাদা branch-এ Cargo.toml বদলে cargo update -p laravel-rust
+// 4) breaking change তালিকা ধরে ঠিক করা  5) cargo test সব সবুজ
+// 6) তবেই deploy। সরাসরি আসল server-এ update কখনো নয়।
+
+// 7) GitHub portfolio — push-এর আগে secret যাচাই
+git status --short          // .env দেখা যাওয়া চলবে না
+git check-ignore .env       // .env বাদ কিনা প্রমাণ
+git add -A && git status --short
+// .gitignore-এ থাকতেই হবে: .env, .env.production, /target, /node_modules
+// README-তে: demo project + নমুনা data সবার আগে, feature তালিকা,
+// tech stack, চালানোর ধাপ, test command, security সতর্কতা।
+// Screenshot শুধু demo data-র; আসল নাম-নম্বর কখনো নয়।
+// একবার secret উঠে গেলে key বদলানোই একমাত্র উপায়।
+
+// মনে রাখুন:
+// - Deploy-এর আগে checklist + cargo test
+// - প্রতিদিন backup, server-এর বাইরে অনুলিপি, মাসে restore পরীক্ষা
+// - সপ্তাহে log + failed job, প্রতি 5 মিনিটে uptime খবর
+// - Beta update: backup, guide, branch, test, তারপর deploy

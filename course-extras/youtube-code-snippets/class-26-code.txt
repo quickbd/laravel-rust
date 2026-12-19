@@ -1,0 +1,152 @@
+// Class 26-এর মূল অংশ (আসল app-এ order history, timeline, ownership চালিয়ে যাচাই করা)
+
+// src/http/handlers/orders.rs
+use laravel::auth::Authenticated;
+use laravel::inertia::{self, Page, props};
+
+use crate::models::{Order, User};
+
+// Class 26: customer-এর নিজের order history।
+// মূল নিয়ম ownership: query-তেই user_id শর্ত, তাই অন্যের order
+// তালিকাতেই আসে না; detail-এ অন্যের id বসালে 404 (আছে কিনা জানানো নয়)।
+// Status বদলান admin (Class 27) — customer শুধু দেখে।
+
+pub fn status_label(status: &str) -> &'static str {
+    match status {
+        "pending" => "অপেক্ষায়",
+        "confirmed" => "নিশ্চিত হয়েছে",
+        "shipped" => "পাঠানো হয়েছে",
+        "delivered" => "পৌঁছেছে",
+        "cancelled" => "বাতিল",
+        _ => "অজানা",
+    }
+}
+
+// Timeline-এর ধাপ: pending 0, confirmed 1, shipped 2, delivered 3।
+// Cancelled আলাদা — যাত্রা থেমে গেছে, ধাপের হিসাবে আসে না।
+pub fn status_step(status: &str) -> i64 {
+    match status {
+        "pending" => 0,
+        "confirmed" => 1,
+        "shipped" => 2,
+        "delivered" => 3,
+        _ => -1,
+    }
+}
+
+// আমার order তালিকা: শুধু নিজের, সর্বশেষ আগে, প্রতি পাতায় 5টা।
+// with_count দিয়ে item না এনেই item সংখ্যা।
+pub async fn index(user: Authenticated<User>) -> laravel::Result<Page> {
+    let page = Order::query()
+        .with_count(Order::items)
+        .filter(Order::user_id.eq(user.id as i64))
+        .order_by(Order::id.desc())
+        .paginate(5)
+        .await?;
+    let rows: Vec<serde_json::Value> = page
+        .items()
+        .iter()
+        .map(|order| {
+            serde_json::json!({
+                "id": order.id,
+                "status": order.status,
+                "status_label": status_label(&order.status),
+                "total": order.total,
+                "discount": order.discount,
+                "coupon_code": order.coupon_code,
+                "items_count": order.items.count(),
+                "created_at": order.created_at,
+            })
+        })
+        .collect();
+    Ok(inertia::render(
+        "MyOrders",
+        props! {
+            shopName => "DemoShop",
+            orders => rows,
+            pagination => serde_json::json!({
+                "total": page.total(),
+                "per_page": page.per_page(),
+                "current_page": page.current_page(),
+                "last_page": page.last_page(),
+            }),
+        },
+    ))
+}
+
+// একটা order-এর বিস্তারিত: snapshot item, পুরো হিসাব, status timeline।
+pub async fn show(user: Authenticated<User>, mut order: Order) -> laravel::Result<Page> {
+    laravel::abort_if(order.user_id != user.id as i64, 404)?;
+    order.load(Order::items).await?;
+    let items: Vec<serde_json::Value> = order
+        .items
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "product_name": item.product_name,
+                "price": item.price,
+                "quantity": item.quantity,
+                "line_total": item.price * item.quantity,
+            })
+        })
+        .collect();
+    Ok(inertia::render(
+        "MyOrderDetails",
+        props! {
+            shopName => "DemoShop",
+            order => serde_json::json!({
+                "id": order.id,
+                "customer_name": order.customer_name,
+                "phone": order.phone,
+                "address": order.address,
+                "subtotal": order.subtotal,
+                "discount": order.discount,
+                "delivery_charge": order.delivery_charge,
+                "total": order.total,
+                "coupon_code": order.coupon_code,
+                "status": order.status,
+                "status_label": status_label(&order.status),
+                "status_step": status_step(&order.status),
+                "created_at": order.created_at,
+            }),
+            items => items,
+        },
+    ))
+}
+
+// src/http/handlers/mod.rs-এ যোগ করুন: pub mod orders;
+
+// src/routes/web.rs — login group-এর ভেতরে (Authenticate):
+// route.get("/my-orders", orders::index);
+// route.get("/my-orders/{order}", orders::show);
+
+// Page: resources/js/pages/MyOrders.tsx
+// মোট order সংখ্যা, প্রতিটা সারি পুরোটাই link — order নম্বর, item সংখ্যা,
+// coupon থাকলে তার code, status badge রংসহ (pending হলুদ, confirmed নীল,
+// shipped বেগুনি, delivered সবুজ, cancelled লাল), মোট টাকা COD।
+// খালি তালিকায় সুন্দর খালি অবস্থা আর Shop বোতাম, error নয়।
+// নিচে pagination বোতাম, প্রতি পাতায় 5টা।
+//
+// resources/js/pages/MyOrderDetails.tsx
+// উপরে ফেরত যাওয়ার link, order নম্বর, status ও বাংলা মানে।
+// Timeline চার ধাপ — pending, confirmed, shipped, delivered;
+// পার হওয়া ধাপ গাঢ় রঙে টিকসহ। Cancelled হলে লাল বার্তা, ধাপ নয়।
+// Snapshot item, subtotal, coupon ছাড়, delivery, মোট, নাম/ফোন/ঠিকানা।
+//
+// Dashboard.tsx, ShopLayout.tsx (login থাকলে), OrderSuccess.tsx —
+// তিন জায়গাতেই "আমার Order" link href=/my-orders।
+// Link লুকানো নিরাপত্তা নয়, আসল পাহারা server-এ।
+
+// Demo order: checkout flow দিয়ে আরও 6টা demo order দেওয়া হয়েছে,
+// তারপর status নমুনা data হিসেবে sqlite দিয়ে বসানো (delivered, shipped,
+// confirmed, cancelled) — admin status বদল Class 27-এ আসবে।
+// Cancelled demo order-এর stock ফেরত দেওয়া হয়েছে।
+
+// পরীক্ষা (browser বা curl cookie jar-এ, সব demo data):
+// 1. Login ছাড়া /my-orders — 302 login page
+// 2. Checkout Demo login — total 7, প্রতি পাতায় 5, সর্বশেষ আগে,
+//    দ্বিতীয় পাতায় বাকি 2টা, সবচেয়ে পুরনো order #1 শেষে
+// 3. Delivered order-এর detail — status_step 3, snapshot হিসাব মেলে
+// 4. Cancelled order — status_step -1, লাল বার্তা, stock ফেরত
+// 5. নতুন customer — খালি তালিকা total 0, অন্যের order-এ 404
+// নিজের আসল ফোন/ঠিকানা শেখার app-এ দেবেন না — demo তথ্য ব্যবহার করুন।

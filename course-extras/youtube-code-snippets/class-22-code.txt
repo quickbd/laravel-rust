@@ -1,0 +1,129 @@
+// Class 22-এর মূল অংশ (আসল app-এ চালিয়ে যাচাই করা)
+
+// src/http/handlers/shop.rs
+// Class 22: customer shop page — খোঁজা, category, দামের range, sort, pagination।
+// Guest-ও দেখতে পারে; দাম integer টাকায়, সব data নমুনা (Demo)।
+#[laravel::query]
+pub struct ShopQuery {
+    #[default]
+    pub q: String,
+    pub category_id: Option<i64>,
+    pub min_price: Option<i64>,
+    pub max_price: Option<i64>,
+    #[default]
+    pub sort: String,
+}
+
+// Stock অবস্থা server-এই হিসাব (Class 21-এর একই নিয়ম):
+// 0 হলে out, 1 থেকে 5 low, বেশি হলে ok। Stock শেষ product লুকানো হয় না।
+fn stock_status(stock: i64) -> &'static str {
+    if stock <= 0 {
+        "out"
+    } else if stock <= 5 {
+        "low"
+    } else {
+        "ok"
+    }
+}
+
+pub async fn shop(Query(query): Query<ShopQuery>) -> laravel::Result<Page> {
+    // দামের সীমা পরিষ্কার করা: negative হলে 0, min বড় হলে দুটো বদলে নেওয়া,
+    // যাতে ভুল করে উল্টো range দিলেও খালি ফল না আসে।
+    let mut min_price = query.min_price.map(|v| v.max(0));
+    let mut max_price = query.max_price.map(|v| v.max(0));
+    if let (Some(min), Some(max)) = (min_price, max_price) {
+        if min > max {
+            min_price = Some(max);
+            max_price = Some(min);
+        }
+    }
+    let base = Product::query()
+        .with(Product::category)
+        .filter(Product::name.contains(&query.q))
+        .when_some(query.category_id, |q, category_id| {
+            q.filter(Product::category_id.eq(category_id))
+        })
+        .when_some(min_price, |q, min| q.filter(Product::price.ge(min)))
+        .when_some(max_price, |q, max| q.filter(Product::price.le(max)));
+    // Sort: অজানা মান এলে newest (বড় id আগে) — ভুল sort-এ page ভাঙে না।
+    let page = match query.sort.as_str() {
+        "price_asc" => base.order_by(Product::price).paginate(8).await?,
+        "price_desc" => base.order_by(Product::price.desc()).paginate(8).await?,
+        "name" => base.order_by(Product::name).paginate(8).await?,
+        _ => base.order_by(Product::id.desc()).paginate(8).await?,
+    };
+    let rows: Vec<Value> = page
+        .items()
+        .iter()
+        .map(|product| {
+            json!({
+                "id": product.id,
+                "name": product.name,
+                "price": product.price,
+                "stock": product.stock,
+                "stock_status": stock_status(product.stock),
+                "image_path": product.image_path,
+                "category": product.category.as_ref().map(|c| c.name.clone()),
+            })
+        })
+        .collect();
+    // Sidebar-এর জন্য category তালিকা সংখ্যাসহ।
+    let categories = Category::query()
+        .with_count(Category::products)
+        .order_by(Category::id)
+        .get()
+        .await?;
+    let category_rows: Vec<Value> = categories
+        .iter()
+        .map(|category| {
+            json!({
+                "id": category.id,
+                "name": category.name,
+                "products_count": category.products.count(),
+            })
+        })
+        .collect();
+    Ok(inertia::render(
+        "Shop",
+        props! {
+            shopName => "DemoShop",
+            products => rows,
+            categories => category_rows,
+            filters => json!({
+                "q": query.q,
+                "category_id": query.category_id,
+                "min_price": min_price,
+                "max_price": max_price,
+                "sort": query.sort,
+            }),
+            pagination => json!({
+                "total": page.total(),
+                "per_page": page.per_page(),
+                "current_page": page.current_page(),
+                "last_page": page.last_page(),
+            }),
+        },
+    ))
+}
+
+// src/routes/web.rs — shop page সবার জন্য খোলা, middleware নেই:
+// route.get("/shop", shop::shop);
+// Navigation-এ Shop link এখন /shop-এ যায়, home page-এর বোতামও।
+
+// Page: resources/js/pages/Shop.tsx
+// বাঁদিকে sidebar: সব category সংখ্যাসহ, বাছা category গাঢ় রঙে।
+// উপরে GET form: q, min_price, max_price, sort বাছাই, খুঁজুন, সব মুছুন।
+// কার্ডে ছবি বা নামের প্রথম অক্ষরের বাক্স, category, নাম, দাম টাকায়,
+// stock badge (out লাল Stock শেষ, low হলুদ, ok সবুজ Stock আছে)।
+// খালি ফলে: কোনো product পাওয়া যায়নি + সব product দেখার বোতাম।
+// নিচে pagination link, প্রতিটা link-এ সব শর্ত ধরে রাখা হয়।
+
+// পরীক্ষা (browser বা curl-এ):
+// 1. Login ছাড়া /shop — 200, total 16, প্রতি পাতায় 8, মোট 2 পাতা
+// 2. /shop?q=shoe — total 2; /shop?category_id=3 — Electronics total 4
+// 3. /shop?min_price=500&max_price=1000&sort=price_asc — total 5
+//    উল্টো range min 1000, max 500 দিলেও total 5 (server বদলে নেয়)
+// 4. sort=price_asc / price_desc / name — ক্রম বদলায়, total একই 16
+// 5. /shop?category_id=2&max_price=1000&sort=price_asc — Fashion total 3
+// 6. অদ্ভুত শব্দ খুঁজলে total 0, খালি অবস্থার লেখা, error নয়
+// সব product নমুনা data, দাম integer টাকায়।

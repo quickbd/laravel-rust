@@ -1,0 +1,29 @@
+// src/routes/web.rs
+route.get("/products/{id}", products::show);
+route.get("/products/{id}/link", products::link);
+
+// src/http/handlers/products.rs
+pub async fn show(Params(id): Params<u64>) -> (StatusCode, String) {
+    match demo_product(id) {
+        Some((name, price)) => (
+            StatusCode::OK,
+            format!("Product {id}: {name} - {price} taka (demo data)"),
+        ),
+        None => (
+            StatusCode::NOT_FOUND,
+            format!("Product {id} not found (demo data)"),
+        ),
+    }
+}
+
+pub async fn link(Params(id): Params<u64>) -> laravel::Result<String> {
+    Ok(format!("Link to product {id}: {}", route!(show, id)?))
+}
+
+// src/routes/api.rs
+route.get("/products/{id}", async |Params(id): Params<u64>| {
+    Json(json!({ "id": id, "demo": true }))
+});
+route.post("/cart/add", async || {
+    Json(json!({ "message": "Added to cart (demo)", "demo": true }))
+});

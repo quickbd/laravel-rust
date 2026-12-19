@@ -1,0 +1,103 @@
+// Class 18-এর মূল অংশ (আসল app-এ চালিয়ে যাচাই করা)
+
+// 1) Migration: laravel make:migration add_image_path_to_products_table
+// database/migrations/..._add_image_path_to_products_table.rs
+use laravel::db::Transaction;
+
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .alter("products", |table| {
+            table.string("image_path").nullable();
+        })
+        .await
+}
+
+// তারপর: laravel migrate
+
+// 2) src/models/product.rs — Product struct-এর ভেতরে যোগ করুন:
+//     #[default]
+//     pub image_path: Option<String>,
+
+// 3) src/http/handlers/products.rs — upload handler
+// image rule ফাইলের ভেতরের contents দেখে যাচাই করে,
+// নাম বদলে text file দিলে চলবে না। সর্বোচ্চ 2048 kilobyte।
+#[laravel::input]
+#[validate(authenticated)]
+pub struct UploadProductImage {
+    #[validate(required, image, max_kilobytes(2048))]
+    pub image: laravel::http::UploadedFile,
+}
+
+pub async fn upload_image(
+    mut product: Product,
+    Valid(form): Valid<UploadProductImage>,
+) -> laravel::Result<Redirect> {
+    // store() নিজে random নাম বানায়, extension contents থেকে নেয়।
+    // user-এর দেওয়া আসল নাম কখনো বিশ্বাস করা হয় না।
+    let path = form.image.store("products").disk("public").await?;
+    let old_path = product.image_path.clone();
+    laravel::model::update!(product { image_path: Some(path.clone()) }).await?;
+    // নতুন ছবি save হওয়ার পর পুরনো file মুছে ফেলা।
+    if let Some(old) = old_path {
+        laravel::storage::disk("public")?.delete(&old).await?;
+    }
+    inertia::flash(
+        "toast",
+        format!("Image saved for {} at /storage/{path}", product.name),
+    )?;
+    Ok(Redirect::to("/products"))
+}
+
+// 4) Private invoice — default local disk (storage/app/private),
+// সরাসরি URL নেই; login করা user handler দিয়ে download করে।
+pub async fn invoice(
+    _user: Authenticated<User>,
+    product: Product,
+) -> laravel::Result<laravel::storage::FileResponse> {
+    let path = format!("invoices/product-{}.txt", product.id);
+    if laravel::storage::missing(&path).await? {
+        laravel::storage::put(
+            &path,
+            format!(
+                "DemoShop invoice (demo data)\nProduct: {}\nPrice: {} taka\n",
+                product.name, product.price
+            ),
+        )
+        .await?;
+    }
+    Ok(laravel::storage::download(&path)?.name("invoice-demo.txt"))
+}
+
+// 5) Product মুছলে ছবির file-ও মোছা (destroy handler-এর ভেতরে):
+//     if let Some(path) = &product.image_path {
+//         laravel::storage::disk("public")?.delete(path).await?;
+//     }
+//     product.delete().await?;
+
+// 6) src/routes/web.rs — upload admin group-এ, invoice login group-এ
+// route.middleware((Authenticate, ensure_admin)).group(|route| {
+//     // ... আগের admin route-গুলো
+//     route.post("/products/{product}/image", products::upload_image);
+// });
+// route.middleware(Authenticate).group(|route| {
+//     route.get("/products/{product}/invoice", products::invoice);
+// });
+
+// 7) EditProduct.tsx — ছবি দেখানো ও upload form (মূল অংশ)
+// {product.image_path
+//     ? <img src={`/storage/${product.image_path}`} alt={product.name} />
+//     : <p>এখনো কোনো ছবি নেই</p>}
+// <Form action={`/products/${product.id}/image`} method="post"
+//       encType="multipart/form-data">
+//     <input name="image" type="file" accept="image/*" />
+//     <button type="submit">Upload image</button>
+// </Form>
+
+// পরীক্ষা (browser বা curl-এ):
+// 1. Admin login করে edit page থেকে demo ছবি upload করুন
+// 2. Product detail-এ image ঠিকানা, সেই ঠিকানায় 200 ও ছবি
+// 3. Text file-এর নাম বদলে .jpg করে পাঠান — 422 আসা উচিত
+// 4. Customer login করে upload চেষ্টা — 403 আসা উচিত
+// 5. Login ছাড়া /products/1/invoice — login page-এ ফেরত;
+//    login করে গেলে invoice-demo.txt download হবে
+// নিজের ব্যক্তিগত ছবি শেখার app-এ তুলবেন না — public ছবি সবাই দেখতে পারে।
